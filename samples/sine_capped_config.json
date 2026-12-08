@@ -1,0 +1,32 @@
+{
+  "case_type": "sine",
+  "room_temp": 25.0,
+  "interlayer_limit": 100.0,
+  "materials": [
+    {
+      "id": "ceramic_fiber",
+      "name": "硅酸铝纤维板（单层正弦验证板 L=100 mm）",
+      "thickness": 0.1,
+      "rho": 260.0,
+      "cp": 1050.0,
+      "k": 0.14,
+      "description": "热面侧常用耐火隔热材料，α≈5.1e-7 m²/s"
+    }
+  ],
+  "sine_amplitude": 80.0,
+  "sine_end_time": 1800.0,
+  "tiers": [
+    {
+      "id": "tier16",
+      "cells_per_layer": 16,
+      "max_steps": 5
+    },
+    {
+      "id": "tier32",
+      "cells_per_layer": 32,
+      "max_steps": 20
+    }
+  ],
+  "cfl_safety": 0.9,
+  "history_target": 260
+}

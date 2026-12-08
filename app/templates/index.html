@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>停炉后隔热板夹层升温 · 一维瞬态导热试算</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<header class="site-header">
+  <div class="header-inner">
+    <div class="title-block">
+      <h1>停炉后隔热板夹层升温试算</h1>
+      <p class="subtitle">双层板一维瞬态导热（C++ 显式 FTCS 求解器）· 热面分段恒温方案 · 夹层限温与分档步数上限</p>
+    </div>
+    <div class="badges">
+      <span class="badge badge-flask">Flask</span>
+      <span class="badge badge-cpp">C++17</span>
+      <span class="badge badge-asan">ASan/UBSan 已检</span>
+      <span class="badge badge-compose">Docker Compose</span>
+    </div>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ===================== 左侧：参数控制 ===================== -->
+  <section class="panel control-panel" aria-label="试算参数">
+    <div class="sample-tabs" role="tablist">
+      <button type="button" class="sample-tab active" data-sample="pulse" role="tab" aria-selected="true">
+        停炉短脉冲<span class="tab-sub">双层板 · 四段恒温</span>
+      </button>
+      <button type="button" class="sample-tab" data-sample="sine" role="tab" aria-selected="false">
+        单层正弦初温<span class="tab-sub">解析解误差验证</span>
+      </button>
+    </div>
+
+    <form id="trial-form" autocomplete="off">
+      <fieldset id="composite-fields">
+        <legend class="section-label">双层板预置材料</legend>
+        <label class="field">
+          <span class="field-label">材料组合（热面侧 → 冷面侧）</span>
+          <select id="material-pair"></select>
+        </label>
+        <div id="material-table" class="material-table"></div>
+      </fieldset>
+
+      <fieldset id="sine-fields" hidden>
+        <legend class="section-label">单层验证板与正弦初温</legend>
+        <div id="sine-material" class="material-table"></div>
+        <div class="form-row">
+          <label class="field">
+            <span class="field-label">正弦振幅 A (°C)</span>
+            <input type="number" id="sine-amplitude" step="any" min="0" value="80" />
+          </label>
+          <label class="field">
+            <span class="field-label">同一终点时刻 (s)</span>
+            <input type="number" id="sine-end-time" step="any" min="1" value="1800" />
+          </label>
+        </div>
+        <p class="hint">初温 T(x,0)=T₀+A·sin(πx/L)，两端均为室温 T₀；解析解见结果区。</p>
+      </fieldset>
+
+      <fieldset>
+        <legend class="section-label">边界与判定</legend>
+        <div class="form-row">
+          <label class="field">
+            <span class="field-label">室温 T₀ (°C)｜初温=冷面温度</span>
+            <input type="number" id="room-temp" step="any" value="25" />
+          </label>
+          <label class="field" id="limit-field">
+            <span class="field-label">夹层限温 (°C)</span>
+            <input type="number" id="interlayer-limit" step="any" value="100" />
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset id="schedule-fieldset">
+        <legend class="section-label">热面分段恒温方案
+          <button type="button" id="add-stage" class="btn-mini">＋ 添加恒温段</button>
+        </legend>
+        <div class="schedule-wrap">
+          <table class="schedule-table">
+            <thead>
+              <tr><th>#</th><th>热面温度 (°C)</th><th>恒温时长 (s)</th><th>说明</th><th></th></tr>
+            </thead>
+            <tbody id="schedule-rows"></tbody>
+          </table>
+        </div>
+        <div class="schedule-summary">
+          方案总时长 <strong id="schedule-total">–</strong> s
+          （<span id="schedule-total-min">–</span> min）；
+          <span class="align-note">换温时刻自动对齐时间步边界（每段整数步）</span>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend class="section-label">每档步数上限（全程总步数预算）</legend>
+        <div class="form-row">
+          <label class="field">
+            <span class="field-label">16 格/层档 上限（步，整数）</span>
+            <input type="number" id="cap16" step="1" min="1" value="2000" />
+          </label>
+          <label class="field">
+            <span class="field-label">32 格/层档 上限（步，整数）</span>
+            <input type="number" id="cap32" step="1" min="1" value="8000" />
+          </label>
+        </div>
+        <p class="hint">预算耗尽而未到末段结束时，该档标记「未完成」，且不进行两档对照。</p>
+      </fieldset>
+
+      <div class="actions">
+        <button type="submit" id="run-btn" class="btn-primary">开始试算</button>
+        <button type="button" id="reset-btn" class="btn-ghost">恢复样例默认</button>
+      </div>
+      <div id="form-error" class="form-error" hidden></div>
+    </form>
+
+    <details class="method-details">
+      <summary>方法与数值约定</summary>
+      <div class="method-body">
+        <p>控制方程：ρᵢcₚ,ᵢ ∂T/∂t = kᵢ ∂²T/∂x²（每层物性预置、取常数）。热面 x=0 为分段恒温 Dirichlet 边界；冷面 x=L 恒为室温 T₀；全场初温 T₀。</p>
+        <p>层间共用同一节点（温度连续），界面控制体取两侧半格做有限体积能量平衡，保证热流守恒：C·dT<sub>if</sub>/dt = (k₁/Δx₁)(T<sub>left</sub>−T<sub>if</sub>) + (k₂/Δx₂)(T<sub>right</sub>−T<sub>if</sub>)，其中 C=½(ρ₁cₚ,₁Δx₁+ρ₂cₚ,₂Δx₂)。</p>
+        <p>时间推进为显式 FTCS。每档先按最严稳定限（内部 r=αΔt/Δx²≤1/2 与界面 C/G）乘安全系数 0.9 得目标步长，再把每个恒温段切成整数步，故段内 Δt 可略有差异、换温必在步边界。</p>
+        <p>两档网格：每层 16 格（双层共 33 节点）与每层 32 格（共 65 节点）。求解器为 C++17，交付前经 ASan+UBSan 与 100 项断言测试。</p>
+      </div>
+    </details>
+  </section>
+
+  <!-- ===================== 右侧：结果 ===================== -->
+  <section class="results" aria-label="试算结果">
+    <div id="loading-bar" class="loading-bar" hidden><span class="spinner"></span> C++ 求解中…</div>
+    <div id="api-error" class="api-error" hidden></div>
+
+    <div class="result-summary card" id="result-summary" hidden>
+      <div class="summary-item"><span class="summary-k">样例</span><span class="summary-v" id="sum-case">–</span></div>
+      <div class="summary-item"><span class="summary-k">目标终点</span><span class="summary-v" id="sum-end">–</span></div>
+      <div class="summary-item"><span class="summary-k">求解墙钟</span><span class="summary-v" id="sum-elapsed">–</span></div>
+      <div class="summary-item"><span class="summary-k">两档状态</span><span class="summary-v" id="sum-status">–</span></div>
+    </div>
+
+    <div class="tier-cards" id="tier-cards"></div>
+
+    <!-- 复合样例：夹层历史 + 终态剖面 -->
+    <div id="composite-results">
+      <div class="card chart-card">
+        <div class="card-head">
+          <h2>夹层温度历程与限温判定</h2>
+          <span class="card-sub">界面节点 T<sub>if</sub>（°C）随时间（s）</span>
+        </div>
+        <canvas id="chart-history" class="chart-canvas"></canvas>
+        <div class="chart-legend" id="legend-history"></div>
+      </div>
+
+      <div class="card chart-card">
+        <div class="card-head">
+          <h2>末态温度沿板厚分布</h2>
+          <span class="card-sub">算到时刻的全场剖面（x 单位 mm）</span>
+        </div>
+        <canvas id="chart-profile" class="chart-canvas"></canvas>
+        <div class="chart-legend" id="legend-profile"></div>
+      </div>
+
+      <div class="card comparison-card">
+        <div class="card-head">
+          <h2>两档对照：夹层峰温与首次越限时刻</h2>
+          <span class="card-sub" id="comparison-rule">仅当两档均算完才对照</span>
+        </div>
+        <div id="comparison-body"></div>
+      </div>
+    </div>
+
+    <!-- 正弦样例：解析误差 -->
+    <div id="sine-results" hidden>
+      <div class="card chart-card">
+        <div class="card-head">
+          <h2>同一终点的数值解与解析解</h2>
+          <span class="card-sub">单层正弦初温，t = <span id="sine-chart-end">–</span> s</span>
+        </div>
+        <canvas id="chart-sine" class="chart-canvas"></canvas>
+        <div class="chart-legend" id="legend-sine"></div>
+      </div>
+
+      <div class="card verification-card">
+        <div class="card-head">
+          <h2>两档误差对照（对解析解）</h2>
+          <span class="card-sub">细档误差必须下降</span>
+        </div>
+        <div id="sine-verdict"></div>
+        <div id="sine-table"></div>
+      </div>
+    </div>
+
+    <div class="card placeholder-card" id="placeholder">
+      <p>参数就绪后点击「开始试算」；页面首次打开会自动运行「停炉短脉冲」样例。</p>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <span>Flask + C++17 一维瞬态导热试算页 · 求解器位于 <code>solver/</code>，可用 <code>docker compose up --build</code> 启动</span>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

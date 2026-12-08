@@ -1,0 +1,16 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# C++ build artifacts (compiled inside the Docker image / Makefile)
+solver/build/
+*.o
+*.obj
+
+# Logs and local temp
+*.log
+/tmp/

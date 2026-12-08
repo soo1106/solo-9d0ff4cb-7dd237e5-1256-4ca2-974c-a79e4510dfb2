@@ -1,0 +1,23 @@
+services:
+  heat-trial:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: heat-insulation-trial:latest
+    container_name: heat-insulation-trial
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      - PORT=8000
+      - HEAT_SOLVER_BIN=/app/solver/build/heat_solver
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 8s
