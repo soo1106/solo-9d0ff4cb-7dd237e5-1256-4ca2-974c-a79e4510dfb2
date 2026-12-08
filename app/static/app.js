@@ -1,4 +1,4 @@
-/* 停炉后隔热板夹层升温试算页 —— 纯原生 JS，无外部依赖。 */
+/* 停炉隔热板热面峰温反求试算页 —— 纯原生 JS，无外部依赖。 */
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -12,10 +12,15 @@ const COLORS = {
   grid: "#e2e8f0",
   axisText: "#94a3b8",
   switch: "#cbd5e1",
+  box: "#f59e0b",
+  diagonal: "#64748b",
 };
 
+// Reference interval for the canonical 600/1200 s two-reading sample.
+const REFERENCE_INTERVAL = { lo: 641.23, hi: 658.62 };
+
 let DEFAULTS = null;
-let currentSample = "pulse";
+let currentSample = "inverse";
 let lastConfig = null;
 let lastResult = null;
 const chartRegistry = new Map();
@@ -118,7 +123,9 @@ class LineChart {
       if (Number.isFinite(y)) { ymin = Math.min(ymin, y); ymax = Math.max(ymax, y); }
     };
     for (const s of spec.series || []) for (const [x, y] of s.points) consider(x, y);
-    for (const hl of spec.hLines || []) consider(0, hl.y); // y only
+    for (const poly of spec.polygons || []) for (const [x, y] of poly.points) consider(x, y);
+    for (const r of spec.rects || []) { consider(r.x0, r.y0); consider(r.x1, r.y1); }
+    for (const hl of spec.hLines || []) consider(0, hl.y);
     for (const vl of spec.vLines || []) consider(vl.x, 0);
     if (spec.xDomain) { xmin = spec.xDomain[0]; xmax = spec.xDomain[1]; }
     if (spec.yDomain) { ymin = spec.yDomain[0]; ymax = spec.yDomain[1]; }
@@ -129,6 +136,10 @@ class LineChart {
     if (!spec.yDomain) {
       const pad = (ymax - ymin) * 0.10;
       ymin -= pad; ymax += pad;
+    }
+    if (!spec.xDomain) {
+      const padx = (xmax - xmin) * 0.06;
+      xmin -= padx; xmax += padx;
     }
 
     const X = (x) => m.l + ((x - xmin) / (xmax - xmin)) * pw;
@@ -177,11 +188,51 @@ class LineChart {
     ctx.rect(m.l, m.t, pw, ph);
     ctx.clip();
 
+    // Rectangles (search box / material bands).
+    for (const r of spec.rects || []) {
+      const x0 = X(r.x0), x1 = X(r.x1), y0 = Y(r.y0), y1 = Y(r.y1);
+      ctx.fillStyle = r.fill || "rgba(245,158,11,0.06)";
+      ctx.fillRect(x0, Math.min(y0, y1), Math.max(1, x1 - x0), Math.abs(y1 - y0));
+      if (r.stroke) {
+        ctx.strokeStyle = r.stroke;
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash(r.dash || [6, 4]);
+        ctx.strokeRect(x0, Math.min(y0, y1), Math.max(1, x1 - x0), Math.abs(y1 - y0));
+        ctx.setLineDash([]);
+      }
+    }
+
     // Material bands (profile chart).
     for (const band of spec.bands || []) {
       const x0 = X(band.x0), x1 = X(band.x1);
       ctx.fillStyle = band.color || "rgba(29,78,216,0.05)";
       ctx.fillRect(x0, m.t, Math.max(1, x1 - x0), ph);
+    }
+
+    // Filled polygons (inverse feasible region).
+    for (const poly of spec.polygons || []) {
+      if (!poly.points || poly.points.length < 2) continue;
+      ctx.beginPath();
+      poly.points.forEach(([x, y], i) => {
+        const px = X(x), py = Y(y);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fillStyle = poly.fill || "rgba(124,58,237,0.12)";
+      ctx.fill();
+      ctx.strokeStyle = poly.color || COLORS.fine;
+      ctx.lineWidth = poly.width || 1.8;
+      ctx.setLineDash(poly.dash || []);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (poly.vertices) {
+        ctx.fillStyle = poly.color || COLORS.fine;
+        for (const [x, y] of poly.points) {
+          ctx.beginPath();
+          ctx.arc(X(x), Y(y), 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
     }
 
     // Vertical marker lines.
@@ -222,7 +273,7 @@ class LineChart {
     }
     ctx.restore();
 
-    // Labels for hLines / vLines (unclipped, with halo).
+    // Labels (unclipped, with halo).
     ctx.font = "11px -apple-system, Segoe UI, Microsoft YaHei, sans-serif";
     for (const hl of spec.hLines || []) {
       const y = Y(hl.y);
@@ -271,9 +322,8 @@ window.addEventListener("resize", () => {
 
 function legendHtml(items) {
   return items.map((it) => {
-    const dashClass = it.dash ? " dash" : "";
     const style = `color:${it.color}`;
-    return `<span class="legend-item"><span class="legend-swatch${dashClass}" style="background:${it.color};${it.dash ? "background:repeating-linear-gradient(90deg," + it.color + " 0 6px,transparent 6px 11px)" : ""}"></span>${escapeHtml(it.name)}</span>`;
+    return `<span class="legend-item"><span class="legend-swatch${it.dash ? " dash" : ""}" style="background:${it.color};${it.dash ? "background:repeating-linear-gradient(90deg," + it.color + " 0 6px,transparent 6px 11px)" : ""}"></span>${escapeHtml(it.name)}</span>`;
   }).join("");
 }
 
@@ -361,6 +411,57 @@ function renderScheduleRows(schedule) {
   updateScheduleTotal();
 }
 
+/* ---------------- inverse reading table ---------------- */
+
+function reindexReadings() {
+  document.querySelectorAll("#reading-rows tr").forEach((tr, i) => {
+    tr.querySelector(".col-idx").textContent = String(i + 1);
+  });
+  $("reading-count").textContent = document.querySelectorAll("#reading-rows tr").length;
+}
+
+function updateInverseDuration() {
+  const d1 = num($("inv-d1").value);
+  const d2 = num($("inv-d2").value);
+  const total = (Number.isFinite(d1) ? d1 : 0) + (Number.isFinite(d2) ? d2 : 0);
+  const horizon = DEFAULTS?.inverse_limits?.horizon || 7800;
+  $("inv-duration-total").textContent = fmt(total, 0);
+  $("inv-tail-duration").textContent = fmt(Math.max(0, horizon - total), 0);
+  const el = $("inv-duration-total");
+  el.style.color = total > horizon ? "var(--bad)" : "var(--brand)";
+}
+
+function addReadingRow(rd) {
+  const tb = $("reading-rows");
+  const tr = document.createElement("tr");
+  const t = rd && Number.isFinite(rd.time) ? rd.time : 0;
+  const temp = rd && Number.isFinite(rd.temp) ? rd.temp : 25;
+  const tol = rd && Number.isFinite(rd.tol) ? rd.tol : 0.3;
+  tr.innerHTML = `
+    <td class="col-idx"></td>
+    <td><input type="number" class="in-rd-time" step="any" min="0" max="7800" value="${t}" aria-label="读数时刻秒"></td>
+    <td><input type="number" class="in-rd-temp" step="any" value="${temp}" aria-label="夹层温度"></td>
+    <td><input type="number" class="in-rd-tol" step="any" min="0" value="${tol}" aria-label="允许误差"></td>
+    <td class="col-del"><button type="button" class="btn-del" title="删除该读数" aria-label="删除该读数">×</button></td>`;
+  tr.querySelector(".btn-del").addEventListener("click", () => {
+    if (tb.querySelectorAll("tr").length <= 1) {
+      showFormError("至少保留一条夹层读数");
+      return;
+    }
+    tr.remove();
+    reindexReadings();
+  });
+  tb.appendChild(tr);
+  reindexReadings();
+}
+
+function renderReadingRows(readings) {
+  const tb = $("reading-rows");
+  tb.innerHTML = "";
+  (readings || []).forEach((r) => addReadingRow(r));
+  reindexReadings();
+}
+
 /* ---------------- sample switching / config collection ---------------- */
 
 function hideErrors() {
@@ -395,27 +496,40 @@ function loadSample(name, autorun = true) {
   $("cap32").value = cfg.tiers[1].max_steps;
   hideErrors();
 
-  if (name === "pulse") {
-    $("composite-fields").hidden = false;
-    $("sine-fields").hidden = true;
-    $("schedule-fieldset").hidden = false;
-    $("limit-field").style.display = "";
+  // Toggle fieldset visibility per case.
+  const isInverse = name === "inverse";
+  const isPulse = name === "pulse";
+  const isSine = name === "sine";
+  $("inverse-fields").hidden = !isInverse;
+  $("composite-fields").hidden = isSine;
+  $("sine-fields").hidden = !isSine;
+  $("schedule-fieldset").hidden = !isPulse;
+  $("limit-field").style.display = isSine ? "none" : "";
+  $("inverse-material-hint").hidden = !isInverse;
+  $("material-pair-field").style.display = isInverse ? "none" : "";
+  $("material-pair").disabled = isInverse;
+
+  // Result panels.
+  $("inverse-results").hidden = !isInverse;
+  $("composite-results").style.display = isPulse ? "" : "none";
+  $("sine-results").hidden = !isSine;
+
+  if (isInverse) {
+    $("interlayer-limit").value = 100;
+    $("inv-d1").value = cfg.inverse.stage1_duration;
+    $("inv-d2").value = cfg.inverse.stage2_duration;
+    renderPairMaterials("fiber_rock");
+    renderReadingRows(cfg.inverse.readings);
+    updateInverseDuration();
+  } else if (isPulse) {
     $("interlayer-limit").value = cfg.interlayer_limit;
     $("material-pair").value = cfg.material_pair || "fiber_rock";
     renderPairMaterials($("material-pair").value);
     renderScheduleRows(cfg.schedule);
-    $("composite-results").style.display = "";
-    $("sine-results").hidden = true;
   } else {
-    $("composite-fields").hidden = true;
-    $("sine-fields").hidden = false;
-    $("schedule-fieldset").hidden = true;
-    $("limit-field").style.display = "none";
     $("sine-amplitude").value = cfg.sine_amplitude;
     $("sine-end-time").value = cfg.sine_end_time;
     renderSineMaterial(cfg.materials[0]);
-    $("composite-results").style.display = "none";
-    $("sine-results").hidden = false;
   }
 
   $("placeholder").style.display = "";
@@ -424,16 +538,15 @@ function loadSample(name, autorun = true) {
   if (autorun) runSolve();
 }
 
-function collectConfig() {
+function collectBase() {
   const room = num($("room-temp").value);
   if (!Number.isFinite(room)) throw new Error("室温须为数值");
   const cap16 = Number($("cap16").value);
   const cap32 = Number($("cap32").value);
   if (!Number.isInteger(cap16) || cap16 < 1) throw new Error("16 格档步数上限须为不小于 1 的整数");
   if (!Number.isInteger(cap32) || cap32 < 1) throw new Error("32 格档步数上限须为不小于 1 的整数");
-
-  const base = {
-    room_temp: room,
+  return {
+    room,
     tiers: [
       { id: "tier16", cells_per_layer: 16, max_steps: cap16 },
       { id: "tier32", cells_per_layer: 32, max_steps: cap32 },
@@ -441,29 +554,74 @@ function collectConfig() {
     cfl_safety: 0.9,
     history_target: 260,
   };
+}
 
-  if (currentSample === "pulse") {
-    const pairId = $("material-pair").value;
-    const pair = DEFAULTS.material_pairs[pairId];
-    const materials = pair.layers.map((mid) => clone(DEFAULTS.material_library[mid]));
-    const schedule = [];
-    document.querySelectorAll("#schedule-rows tr").forEach((tr) => {
-      schedule.push({
-        temp: num(tr.querySelector(".in-temp").value),
-        duration: num(tr.querySelector(".in-dur").value),
-        label: tr.querySelector(".in-label").value || "",
-      });
-    });
-    if (schedule.length === 0) throw new Error("热面分段恒温方案至少需要一段");
-    for (const s of schedule) {
-      if (!Number.isFinite(s.temp)) throw new Error("恒温段存在非法温度");
-      if (!Number.isFinite(s.duration) || s.duration <= 0) throw new Error("每段恒温时长必须为正数");
-    }
-    const limit = num($("interlayer-limit").value);
-    if (!Number.isFinite(limit)) throw new Error("夹层限温须为数值");
-    return { ...base, case_type: "composite", interlayer_limit: limit, materials, schedule, material_pair: pairId };
+function collectInverseConfig() {
+  const base = collectBase();
+  const limits = DEFAULTS.inverse_limits;
+  const d1 = num($("inv-d1").value);
+  const d2 = num($("inv-d2").value);
+  if (!Number.isFinite(d1) || d1 <= 0) throw new Error("第 1 段恒温时长必须为正数");
+  if (!Number.isFinite(d2) || d2 <= 0) throw new Error("第 2 段恒温时长必须为正数");
+  if (d1 + d2 > limits.horizon) throw new Error(`两段时长合计 ${d1 + d2} s 超过 ${limits.horizon} s 上限`);
+
+  const rows = [...document.querySelectorAll("#reading-rows tr")];
+  if (rows.length < 1) throw new Error("至少需要一条夹层读数");
+  if (rows.length > limits.max_readings) throw new Error(`夹层读数最多 ${limits.max_readings} 条`);
+  const readings = [];
+  for (const tr of rows) {
+    const t = num(tr.querySelector(".in-rd-time").value);
+    const temp = num(tr.querySelector(".in-rd-temp").value);
+    const tol = num(tr.querySelector(".in-rd-tol").value);
+    if (!Number.isFinite(t) || t < 0 || t > limits.horizon)
+      throw new Error(`读数时刻须在停炉后 0..${limits.horizon} s 内`);
+    if (!Number.isFinite(temp)) throw new Error("读数温度必须是数值");
+    if (!Number.isFinite(tol) || tol < 0) throw new Error("读数允许误差须为非负数");
+    readings.push({ time: t, temp, tol });
   }
+  const materials = DEFAULTS.material_pairs.fiber_rock.layers
+    .map((mid) => clone(DEFAULTS.material_library[mid]));
+  return {
+    ...base,
+    case_type: "inverse",
+    materials,
+    material_pair: "fiber_rock",
+    inverse: {
+      stage1_duration: d1,
+      stage2_duration: d2,
+      temp_min: limits.temp_min,
+      temp_max: limits.temp_max,
+      horizon: limits.horizon,
+      readings,
+    },
+  };
+}
 
+function collectCompositeConfig() {
+  const base = collectBase();
+  const pairId = $("material-pair").value;
+  const pair = DEFAULTS.material_pairs[pairId];
+  const materials = pair.layers.map((mid) => clone(DEFAULTS.material_library[mid]));
+  const schedule = [];
+  document.querySelectorAll("#schedule-rows tr").forEach((tr) => {
+    schedule.push({
+      temp: num(tr.querySelector(".in-temp").value),
+      duration: num(tr.querySelector(".in-dur").value),
+      label: tr.querySelector(".in-label").value || "",
+    });
+  });
+  if (schedule.length === 0) throw new Error("热面分段恒温方案至少需要一段");
+  for (const s of schedule) {
+    if (!Number.isFinite(s.temp)) throw new Error("恒温段存在非法温度");
+    if (!Number.isFinite(s.duration) || s.duration <= 0) throw new Error("每段恒温时长必须为正数");
+  }
+  const limit = num($("interlayer-limit").value);
+  if (!Number.isFinite(limit)) throw new Error("夹层限温须为数值");
+  return { ...base, case_type: "composite", interlayer_limit: limit, materials, schedule, material_pair: pairId };
+}
+
+function collectSineConfig() {
+  const base = collectBase();
   const amplitude = num($("sine-amplitude").value);
   const endTime = num($("sine-end-time").value);
   if (!Number.isFinite(amplitude) || amplitude < 0) throw new Error("正弦振幅须为非负数值");
@@ -477,6 +635,12 @@ function collectConfig() {
     sine_amplitude: amplitude,
     sine_end_time: endTime,
   };
+}
+
+function collectConfig() {
+  if (currentSample === "inverse") return collectInverseConfig();
+  if (currentSample === "pulse") return collectCompositeConfig();
+  return collectSineConfig();
 }
 
 async function runSolve(ev) {
@@ -516,27 +680,207 @@ async function runSolve(ev) {
   }
 }
 
-/* ---------------- rendering ---------------- */
+/* ---------------- inverse rendering ---------------- */
+
+function isCanonicalInverse(cfg) {
+  const inv = cfg.inverse;
+  if (Math.abs(inv.stage1_duration - 600.0) > 1e-9 ||
+      Math.abs(inv.stage2_duration - 1200.0) > 1e-9) return false;
+  if (inv.readings.length !== 2) return false;
+  const canon = [[1800.0, 73.02, 0.30], [3600.0, 104.87, 0.30]];
+  return inv.readings.every((r, i) =>
+    Math.abs(r.time - canon[i][0]) < 1e-9 &&
+    Math.abs(r.temp - canon[i][1]) < 1e-9 &&
+    Math.abs(r.tol - canon[i][2]) < 1e-9);
+}
+
+function inverseTierCardHtml(t) {
+  let pillClass = "done";
+  let pillText = "可行 · 区间已求出";
+  if (t.status === "infeasible") { pillClass = "error"; pillText = "读数不相容"; }
+  else if (t.status === "step_cap") { pillClass = "incomplete"; pillText = "步数耗尽"; }
+  else if (t.status === "error") { pillClass = "error"; pillText = "求解错误"; }
+  const dotClass = t.cells_per_layer === 16 ? "c16" : "c32";
+
+  const metrics = [
+    `<div class="metric"><div class="m-k">空间网格</div><div class="m-v">每层 ${t.cells_per_layer} 格<span class="unit">${t.total_nodes} 节点</span></div></div>`,
+    `<div class="metric"><div class="m-k">每次系数正算步数</div><div class="m-v">${t.steps_per_run.toLocaleString("zh-CN")}<span class="unit">上限 ${t.max_steps.toLocaleString("zh-CN")}</span></div></div>`,
+    `<div class="metric"><div class="m-k">算到时刻</div><div class="m-v">${fmt(t.time_reached, 1)}<span class="unit">s / 7800</span></div></div>`,
+    `<div class="metric"><div class="m-k">目标 Δt</div><div class="m-v">${fmt(t.dt_target, 3)}<span class="unit">s</span></div></div>`,
+  ];
+  if (t.feasible) {
+    metrics.push(
+      `<div class="metric metric-wide"><div class="m-k">热面峰温区间 max(T₁,T₂)</div><div class="m-v peak-interval">${fmt(t.peak_lower, 2)} ~ ${fmt(t.peak_upper, 2)}<span class="unit">°C</span></div></div>`,
+      `<div class="metric"><div class="m-k">第 1 段温度 T₁ 范围</div><div class="m-v">${fmt(t.t1_lower, 2)} ~ ${fmt(t.t1_upper, 2)}<span class="unit">°C</span></div></div>`,
+      `<div class="metric"><div class="m-k">第 2 段温度 T₂ 范围</div><div class="m-v">${fmt(t.t2_lower, 2)} ~ ${fmt(t.t2_upper, 2)}<span class="unit">°C</span></div></div>`
+    );
+  }
+  const notice = t.message
+    ? `<div class="cross-line ${t.feasible ? "no" : "pending"}">${t.feasible ? "✓ " : "⚠ "}${escapeHtml(t.message || "存在满足全部读数的两段热面温度")}</div>`
+    : `<div class="cross-line no">✓ 存在满足全部读数的两段热面温度，峰温区间已求出（多边形 ${t.polygon.length} 个顶点）</div>`;
+
+  return `<article class="card tier-card">
+    <div class="tier-head">
+      <div class="tier-title"><span class="tier-dot ${dotClass}"></span>${t.cells_per_layer} 格/层档
+        <small style="color:var(--ink-3);font-weight:500">节点 ${t.total_nodes} · ${fmt(t.elapsed_ms, 1)} ms</small></div>
+      <span class="status-pill ${pillClass}">${pillText}</span>
+    </div>
+    <div class="tier-metrics">${metrics.join("")}</div>
+    ${notice}
+  </article>`;
+}
+
+function renderInverseSummary(cfg, r) {
+  const tiers = r.inverse_tiers;
+  const c16 = tiers.find((t) => t.cells_per_layer === 16);
+  const c32 = tiers.find((t) => t.cells_per_layer === 32);
+  const body = $("inverse-summary-body");
+
+  const statusCell = (t) => {
+    if (t.feasible) return `<span class="pill safe">可行</span>`;
+    if (t.status === "infeasible") return `<span class="pill exceed">不相容</span>`;
+    return `<span class="pill incomplete">步数耗尽</span>`;
+  };
+  const intervalCell = (t) => t.feasible
+    ? `${fmt(t.peak_lower, 2)} ~ ${fmt(t.peak_upper, 2)}`
+    : "留空（–）";
+
+  const rows = tiers.map((t) => `<tr>
+      <td class="tier-name-cell"><span class="tier-dot ${t.cells_per_layer === 16 ? "c16" : "c32"}"></span> ${t.cells_per_layer} 格/层${t.cells_per_layer === 16 ? "（粗档）" : "（细档）"}</td>
+      <td>${statusCell(t)}</td>
+      <td>${intervalCell(t)}</td>
+      <td>${t.feasible ? fmt(t.t1_lower, 2) + " ~ " + fmt(t.t1_upper, 2) : "–"}</td>
+      <td>${t.feasible ? fmt(t.t2_lower, 2) + " ~ " + fmt(t.t2_upper, 2) : "–"}</td>
+      <td>${t.steps_per_run.toLocaleString("zh-CN")}</td>
+    </tr>`).join("");
+
+  let banner = "";
+  const canonical = isCanonicalInverse(cfg);
+  if (canonical && c16.feasible && c32.feasible) {
+    const e16lo = Math.abs(c16.peak_lower - REFERENCE_INTERVAL.lo);
+    const e16hi = Math.abs(c16.peak_upper - REFERENCE_INTERVAL.hi);
+    const e32lo = Math.abs(c32.peak_lower - REFERENCE_INTERVAL.lo);
+    const e32hi = Math.abs(c32.peak_upper - REFERENCE_INTERVAL.hi);
+    const fineBetter = e32lo < e16lo && e32hi < e16hi;
+    const fineWithin1 = e32lo <= 1.0 && e32hi <= 1.0;
+    const cls = fineBetter && fineWithin1 ? "ok" : "info";
+    banner = `<div class="compare-verdict ${cls}">
+      参考区间 ${REFERENCE_INTERVAL.lo.toFixed(2)} ~ ${REFERENCE_INTERVAL.hi.toFixed(2)} ℃（细网格收敛值）：
+      粗档两端误差 ${fmt(e16lo, 3)} / ${fmt(e16hi, 3)} ℃，
+      细档两端误差 <span class="error-arrow">${fmt(e32lo, 3)} / ${fmt(e32hi, 3)} ℃</span>；
+      细档两端误差均${fineBetter ? "小于" : "不小于"}粗档，且${fineWithin1 ? "均不超过 1 ℃" : "超过 1 ℃"}。
+    </div>`;
+  } else {
+    const anyBad = tiers.some((t) => !t.feasible);
+    banner = anyBad
+      ? `<div class="compare-verdict info">存在档位未得到区间（读数不相容或步数耗尽），已按约定留空并在下方卡片给出提示。</div>`
+      : `<div class="compare-verdict ok">两档均求出可行峰温区间；细档网格更密，区间更接近网格收敛值。</div>`;
+  }
+
+  body.innerHTML = `
+    <table class="data-table">
+      <thead><tr><th>档位</th><th>状态</th><th>热面峰温区间 (°C)</th><th>T₁ 范围 (°C)</th><th>T₂ 范围 (°C)</th><th>系数正算步数</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${banner}`;
+  $("inverse-rule").textContent = canonical
+    ? "峰温 = max(T₁, T₂)；参考区间 641.23 ~ 658.62 ℃ 为细网格收敛值"
+    : "峰温 = max(T₁, T₂)，区间在可行多边形顶点取得";
+}
+
+function renderPolygonChart(cfg, r) {
+  const lim = DEFAULTS.inverse_limits;
+  const polygons = [];
+  for (const t of r.inverse_tiers) {
+    if (!t.feasible || t.polygon.length < 2) continue;
+    const color = t.cells_per_layer === 16 ? COLORS.coarse : COLORS.fine;
+    polygons.push({
+      points: t.polygon.map((p) => [p[0] ?? p.x, p[1] ?? p.y]),
+      color,
+      fill: t.cells_per_layer === 16 ? "rgba(2,132,199,0.10)" : "rgba(124,58,237,0.16)",
+      vertices: true,
+      width: 1.8,
+    });
+  }
+  const spec = {
+    xLabel: "第 1 段热面温度 T₁ (°C)",
+    yLabel: "第 2 段热面温度 T₂ (°C)",
+    xDomain: [lim.temp_min, lim.temp_max],
+    yDomain: [lim.temp_min, lim.temp_max],
+    rects: [{
+      x0: lim.temp_min, x1: lim.temp_max, y0: lim.temp_min, y1: lim.temp_max,
+      fill: "rgba(245,158,11,0.05)", stroke: COLORS.box, dash: [7, 5],
+    }],
+    polygons,
+    series: [{
+      name: "T₁ = T₂ 对角线",
+      color: COLORS.diagonal,
+      width: 1.4,
+      dash: [4, 4],
+      points: [[lim.temp_min, lim.temp_min], [lim.temp_max, lim.temp_max]],
+    }],
+    xFmt: (v) => fmt(v, 0),
+    yFmt: (v) => fmt(v, 0),
+  };
+  chartFor("chart-polygon").setSpec(spec);
+  $("legend-polygon").innerHTML = legendHtml([
+    { name: "25~800 ℃ 搜索方框", color: COLORS.box, dash: true },
+    { name: "粗档（16 格）可行多边形", color: COLORS.coarse },
+    { name: "细档（32 格）可行多边形", color: COLORS.fine },
+    { name: "T₁ = T₂ 对角线", color: COLORS.diagonal, dash: true },
+  ]);
+}
+
+function renderReadingsTable(cfg, r) {
+  const inv = r.inverse_input || cfg.inverse;
+  const rows = inv.readings.map((rd, i) => `<tr>
+      <td class="tier-name-cell">${i + 1}</td>
+      <td>${fmt(rd.time, 1)}</td>
+      <td>${fmt(rd.temp, 2)}</td>
+      <td>±${fmt(rd.tol, 2)}</td>
+      <td>${fmt(rd.temp - rd.tol, 2)} ~ ${fmt(rd.temp + rd.tol, 2)}</td>
+    </tr>`).join("");
+  const d1 = inv.stage1_duration, d2 = inv.stage2_duration;
+  $("inverse-readings-body").innerHTML = `
+    <p class="hint" style="margin:0 0 8px">热面方案：T₁ 恒温 ${fmt(d1, 0)} s（0~${fmt(d1, 0)} s）→ T₂ 恒温 ${fmt(d2, 0)} s（${fmt(d1, 0)}~${fmt(d1 + d2, 0)} s）→ 回到室温至 ${fmt(inv.horizon, 0)} s。</p>
+    <table class="data-table">
+      <thead><tr><th>#</th><th>时刻 (s)</th><th>读数温度 (°C)</th><th>允许误差</th><th>约束带 (°C)</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+function renderInverse(cfg, r) {
+  $("tier-cards").innerHTML = r.inverse_tiers.map(inverseTierCardHtml).join("");
+  renderInverseSummary(cfg, r);
+  renderPolygonChart(cfg, r);
+  renderReadingsTable(cfg, r);
+}
+
+/* ---------------- forward (pulse/sine) rendering ---------------- */
 
 function renderResult(cfg, r) {
   $("placeholder").style.display = "none";
   $("result-summary").hidden = false;
-  $("sum-case").textContent = r.case_type === "sine" ? "单层正弦初温验证" : "停炉短脉冲 · 双层板";
+  const caseLabel = { inverse: "热面峰温反求 · 双层板", composite: "停炉短脉冲 · 双层板", sine: "单层正弦初温验证" }[r.case_type] || r.case_type;
+  $("sum-case").textContent = caseLabel;
   $("sum-end").textContent = fmtSeconds(r.target_end_time);
-  const elapsed = r.tiers.reduce((a, t) => a + (t.elapsed_ms || 0), 0);
+  const allTiers = r.case_type === "inverse" ? r.inverse_tiers : r.tiers;
+  const elapsed = allTiers.reduce((a, t) => a + (t.elapsed_ms || 0), 0);
   $("sum-elapsed").textContent = `${fmt(elapsed, 1)} ms（两档合计）`;
-  const doneCount = r.tiers.filter((t) => t.completed).length;
+  const doneCount = allTiers.filter((t) => t.feasible !== undefined ? t.feasible : t.completed).length;
   const statusEl = $("sum-status");
-  statusEl.textContent = `${doneCount}/2 档完成`;
+  statusEl.textContent = `${doneCount}/2 档得到结果`;
   statusEl.style.color = doneCount === 2 ? "var(--ok)" : "var(--warn)";
 
-  $("tier-cards").innerHTML = r.tiers.map((t) => tierCardHtml(t, cfg, r)).join("");
-
-  if (cfg.case_type === "composite") {
+  if (cfg.case_type === "inverse") {
+    renderInverse(cfg, r);
+  } else if (cfg.case_type === "composite") {
+    $("tier-cards").innerHTML = r.tiers.map((t) => tierCardHtml(t, cfg, r)).join("");
     renderHistoryChart(cfg, r);
     renderProfileChart(cfg, r);
     renderComparison(r);
   } else {
+    $("tier-cards").innerHTML = r.tiers.map((t) => tierCardHtml(t, cfg, r)).join("");
     renderSine(cfg, r);
   }
 }
@@ -641,7 +985,6 @@ function renderHistoryChart(cfg, r) {
 
 function renderProfileChart(cfg, r) {
   const [c16, c32] = r.tiers;
-  const mm = (arr) => arr.map((x) => x * 1000);
   const bands = [];
   let x0 = 0;
   const bandColors = ["rgba(2,132,199,0.07)", "rgba(124,58,237,0.07)"];
@@ -776,7 +1119,15 @@ async function boot() {
   $("trial-form").addEventListener("submit", runSolve);
   $("reset-btn").addEventListener("click", () => loadSample(currentSample));
   $("add-stage").addEventListener("click", () => addScheduleRow({ temp: 300, duration: 600, label: "" }));
+  $("add-reading").addEventListener("click", () => {
+    const limits = DEFAULTS.inverse_limits;
+    const n = document.querySelectorAll("#reading-rows tr").length;
+    if (n >= limits.max_readings) { showFormError(`夹层读数最多 ${limits.max_readings} 条`); return; }
+    addReadingRow({ time: 0, temp: 25, tol: 0.3 });
+  });
   $("material-pair").addEventListener("change", (e) => renderPairMaterials(e.target.value));
+  $("inv-d1").addEventListener("input", updateInverseDuration);
+  $("inv-d2").addEventListener("input", updateInverseDuration);
   $("trial-form").addEventListener("input", (e) => {
     if (e.target && e.target.matches("input")) $("form-error").hidden = true;
   });
@@ -786,14 +1137,12 @@ async function boot() {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     DEFAULTS = await resp.json();
     populateMaterialSelect();
-    loadSample("pulse");
+    loadSample(DEFAULTS.default_sample || "inverse");
   } catch (err) {
     showApiError("加载默认配置失败：" + err.message);
   }
 }
 
-// The script is at the end of <body> in real pages, but readyState handling
-// also makes the boot robust in script-loaders that execute after DCL.
 if (document.readyState === "loading") {
   window.addEventListener("DOMContentLoaded", boot);
 } else {

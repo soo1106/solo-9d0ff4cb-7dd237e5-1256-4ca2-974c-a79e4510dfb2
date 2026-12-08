@@ -11,6 +11,10 @@ solver/build/
 *.o
 *.obj
 
+# Local-only toolchains/temp used by the verification scripts in-sandbox
+.tmpbuild/
+.npmjsdom/
+
 # Logs and local temp
 *.log
 /tmp/

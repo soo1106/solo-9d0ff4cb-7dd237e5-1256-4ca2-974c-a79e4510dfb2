@@ -22,6 +22,7 @@
 // the tier incomplete.
 #pragma once
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -48,8 +49,62 @@ struct TierConfig {
     long long max_steps = 100000;  // total step budget for the whole run
 };
 
+// One interlayer (layer-interface) temperature reading of the shutdown log.
+// At time `time_s` (0..7800 s after shutdown) the interface temperature was
+// `temp` degC within +/- `tol` degC.
+struct Reading {
+    double time_s = 0.0;
+    double temp = 0.0;   // degC
+    double tol = 0.0;    // degC, one-sided allowance: temp in [temp-tol, temp+tol]
+};
+
+// Inverse case: the two missing constant-temperature hot-face stages.
+// Stage 1 holds T1 for d1 seconds, stage 2 holds T2 for d2 seconds, then the
+// hot face returns to room temperature for the remainder of the 7800 s window.
+struct InverseConfig {
+    double stage1_duration = 600.0;   // s, d1
+    double stage2_duration = 1200.0;  // s, d2
+    double temp_min = 25.0;            // degC, lower bound of T1/T2
+    double temp_max = 800.0;           // degC, upper bound of T1/T2
+    std::vector<Reading> readings;     // 1..512 interlayer readings
+    double horizon = 7800.0;           // s, fixed shutdown observation window
+};
+
+// 2-D point in the (x1, x2) excess-temperature plane, x = T_hot - room.
+struct Point2 {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct InverseTier {
+    std::string id;
+    int cells_per_layer = 0;
+    int total_nodes = 0;
+    bool feasible = false;       // false: readings incompatible -> empty interval
+    bool step_capped = false;    // true: budget exhausted before all readings
+    std::string status;          // ok | infeasible | step_cap | error
+    std::string message;         // Chinese notice for non-ok statuses
+    long long steps_per_run = 0;  // steps used by each coefficient simulation
+    long long max_steps = 0;
+    double time_reached = 0.0;    // step-boundary time the runs reached
+    double dt_target = 0.0;
+    double dt_stab_limit = 0.0;
+    // Bounds on the hot-face PEAK temperature max(T1, T2), degC. Both are NaN
+    // when the interval is left empty (infeasible / step cap).
+    double peak_lower = std::numeric_limits<double>::quiet_NaN();
+    double peak_upper = std::numeric_limits<double>::quiet_NaN();
+    // Supporting bounds on each stage temperature.
+    double t1_lower = std::numeric_limits<double>::quiet_NaN();
+    double t1_upper = std::numeric_limits<double>::quiet_NaN();
+    double t2_lower = std::numeric_limits<double>::quiet_NaN();
+    double t2_upper = std::numeric_limits<double>::quiet_NaN();
+    // Feasible polygon in the actual (T1, T2) degC plane for plotting.
+    std::vector<Point2> polygon;
+    double elapsed_ms = 0.0;
+};
+
 struct SolveConfig {
-    std::string case_type = "composite";  // "composite" | "sine"
+    std::string case_type = "composite";  // "composite" | "sine" | "inverse"
     double room_temp = 25.0;              // degC: initial field + cold face
     std::vector<Material> materials;       // composite: 2 preset layers; sine: 1
     std::vector<Stage> schedule;            // composite hot-face segments
@@ -59,6 +114,7 @@ struct SolveConfig {
     double sine_end_time = 1800.0;         // s
     double cfl_safety = 0.9;               // fraction of the explicit stability limit
     int history_target = 260;              // max sampled history points per series
+    InverseConfig inverse;                  // case_type == "inverse"
 };
 
 struct InterlayerStats {
@@ -167,6 +223,9 @@ struct SolveResult {
     std::vector<TierResult> tiers;
     SineConvergence sine_convergence;
     CompositeComparison comparison;
+    // Inverse case results (empty for composite/sine).
+    std::vector<InverseTier> inverse_tiers;
+    InverseConfig inverse_input;
 };
 
 // Core entry point: never throws for expected validation problems; returns

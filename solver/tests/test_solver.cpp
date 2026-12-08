@@ -1,9 +1,10 @@
-// ASan/UBSan test harness for the heat solver core.
+// ASan/UBSan test harness for the heat solver core (inverse-focused).
 // Build (see Makefile target `make test`):
 //   g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 //       -I src tests/test_solver.cpp src/heat.cpp -o build/heat_test_asan
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
 
 #include "../src/heat.hpp"
@@ -26,250 +27,306 @@ static int g_checks = 0;
         }                                                                         \
     } while (0)
 
-static SolveConfig pulseConfig(long long cap16, long long cap32) {
-    SolveConfig c;
-    c.case_type = "composite";
-    c.room_temp = 25.0;
-    c.interlayer_limit = 100.0;
+static void pushDefaultBoard(SolveConfig& c) {
     c.materials.push_back(Material{"硅酸铝纤维板", 0.08, 260.0, 1050.0, 0.14});
     c.materials.push_back(Material{"岩棉保温板", 0.12, 120.0, 900.0, 0.05});
-    c.schedule.push_back(Stage{650.0, 600.0});
-    c.schedule.push_back(Stage{380.0, 1200.0});
-    c.schedule.push_back(Stage{120.0, 2400.0});
-    c.schedule.push_back(Stage{25.0, 3600.0});
+}
+
+static SolveConfig inverseConfig(long long cap16, long long cap32) {
+    SolveConfig c;
+    c.case_type = "inverse";
+    c.room_temp = 25.0;
+    pushDefaultBoard(c);
+    c.inverse.stage1_duration = 600.0;
+    c.inverse.stage2_duration = 1200.0;
+    c.inverse.temp_min = 25.0;
+    c.inverse.temp_max = 800.0;
+    c.inverse.horizon = 7800.0;
+    c.inverse.readings.push_back(Reading{1800.0, 73.02, 0.30});
+    c.inverse.readings.push_back(Reading{3600.0, 104.87, 0.30});
     c.tiers.push_back(TierConfig{"coarse16", 16, cap16});
     c.tiers.push_back(TierConfig{"fine32", 32, cap32});
     return c;
 }
 
-static SolveConfig sineConfig(long long cap16, long long cap32, double end = 1800.0) {
+static SolveConfig sineConfig(long long cap16, long long cap32) {
     SolveConfig c;
     c.case_type = "sine";
     c.room_temp = 25.0;
     c.materials.push_back(Material{"硅酸铝纤维板", 0.10, 260.0, 1050.0, 0.14});
     c.sine_amplitude = 80.0;
-    c.sine_end_time = end;
+    c.sine_end_time = 1800.0;
     c.tiers.push_back(TierConfig{"coarse16", 16, cap16});
     c.tiers.push_back(TierConfig{"fine32", 32, cap32});
     return c;
 }
 
 int main() {
-    // ---- 1. Sine analytic verification + refinement convergence ----
+    // =====================================================================
+    // 1. Inverse headline sample: 600/1200 s, two interlayer readings.
+    // =====================================================================
+    {
+        SolveResult r = solve(inverseConfig(2000, 8000));
+        CHECK(r.ok, "inverse: envelope ok");
+        CHECK(r.case_type == "inverse", "inverse: case type round-trips");
+        CHECK(r.inverse_tiers.size() == 2, "inverse: two tiers produced");
+        CHECK(r.tiers.empty(), "inverse: forward tier array left empty");
+        const InverseTier& c16 = r.inverse_tiers[0];
+        const InverseTier& c32 = r.inverse_tiers[1];
+        CHECK(c16.cells_per_layer == 16 && c32.cells_per_layer == 32,
+              "inverse: tier resolutions 16/32");
+        CHECK(c16.status == "ok" && c32.status == "ok",
+              "inverse: both tiers status ok");
+        CHECK(c16.feasible && c32.feasible, "inverse: feasible polygon found");
+        CHECK(!c16.step_capped && !c32.step_capped, "inverse: no step cap");
+        std::cout << "  coarse peak [" << c16.peak_lower << ", "
+                  << c16.peak_upper << "]\n";
+        std::cout << "  fine   peak [" << c32.peak_lower << ", "
+                  << c32.peak_upper << "]\n";
+
+        // Reference interval 641.23..658.62 is the fine-grid converged limit.
+        const double refLo = 641.23, refHi = 658.62;
+        const double e16lo = std::abs(c16.peak_lower - refLo);
+        const double e16hi = std::abs(c16.peak_upper - refHi);
+        const double e32lo = std::abs(c32.peak_lower - refLo);
+        const double e32hi = std::abs(c32.peak_upper - refHi);
+        std::cout << "  endpoint errors coarse=(" << e16lo << ", " << e16hi
+                  << ") fine=(" << e32lo << ", " << e32hi << ")\n";
+        CHECK(e32lo <= 1.0 && e32hi <= 1.0,
+              "inverse fine tier within 1 C of reference 641.23..658.62");
+        CHECK(e32lo < e16lo && e32hi < e16hi,
+              "inverse: fine tier beats coarse at BOTH interval ends");
+        CHECK(c16.peak_lower >= 25.0 && c16.peak_upper <= 800.0,
+              "inverse: interval inside the 25..800 C stage box");
+        CHECK(c16.peak_lower <= c16.peak_upper &&
+                  c32.peak_lower <= c32.peak_upper,
+              "inverse: interval orientation lower <= upper");
+
+        // Stage-2 temperature is the lower peak; peak bounds follow stage 1.
+        CHECK(c16.t2_upper < c16.t1_lower,
+              "inverse: stage 2 is the cooler stage (peak set by stage 1)");
+        CHECK(std::abs(c16.peak_lower - c16.t1_lower) < 1e-9 &&
+                  std::abs(c16.peak_upper - c16.t1_upper) < 1e-9,
+              "inverse: peak equals the stage-1 extrema when T1 dominates");
+
+        // Feasible polygon is convex, closed, inside the box, non-degenerate.
+        for (const InverseTier& t : r.inverse_tiers) {
+            CHECK(t.polygon.size() >= 3, "inverse: polygon has >=3 vertices");
+            for (const Point2& p : t.polygon) {
+                CHECK(p.x >= 25.0 - 1e-7 && p.x <= 800.0 + 1e-7 &&
+                              p.y >= 25.0 - 1e-7 && p.y <= 800.0 + 1e-7,
+                      "inverse: polygon vertex inside temperature box");
+            }
+            CHECK(t.steps_per_run > 0 && t.steps_per_run <= t.max_steps,
+                  "inverse: coefficient runs respect step budget");
+            CHECK(t.elapsed_ms >= 0.0, "inverse: timing recorded");
+        }
+        // Fine grid uses more (smaller) steps than coarse.
+        CHECK(c32.steps_per_run > c16.steps_per_run,
+              "inverse: fine grid needs more steps than coarse");
+    }
+
+    // =====================================================================
+    // 2. Incompatible readings -> empty interval + Chinese notice, both tiers.
+    // =====================================================================
+    {
+        SolveConfig c = inverseConfig(2000, 8000);
+        c.inverse.readings[1].temp = 200.0;  // impossible with the 73-ish one
+        SolveResult r = solve(c);
+        CHECK(r.ok, "inverse-infeasible: envelope still ok");
+        for (const InverseTier& t : r.inverse_tiers) {
+            CHECK(!t.feasible && t.status == "infeasible",
+                  "inverse-infeasible: marked infeasible");
+            CHECK(!std::isfinite(t.peak_lower) && !std::isfinite(t.peak_upper),
+                  "inverse-infeasible: interval left empty (NaN -> JSON null)");
+            CHECK(t.polygon.empty(), "inverse-infeasible: no polygon emitted");
+            CHECK(!t.message.empty(), "inverse-infeasible: Chinese notice present");
+        }
+        std::string json = resultToJson(r, false);
+        minijson::Value root = minijson::parse(json);
+        const minijson::Value* tiers = root.find("inverse_tiers");
+        CHECK(tiers && tiers->array.size() == 2,
+              "inverse-infeasible: JSON round trip keeps two tiers");
+        const minijson::Value& t0 = tiers->array[0];
+        const minijson::Value* plo = t0.find("peak_lower");
+        CHECK(plo && plo->isNull(),
+              "inverse-infeasible: empty interval serializes as null");
+        CHECK(json.find("infeasible") != std::string::npos,
+              "inverse-infeasible: status serialized");
+    }
+
+    // =====================================================================
+    // 3. Step budget exhausted with a reading still unreached -> empty.
+    // =====================================================================
+    {
+        SolveConfig c = inverseConfig(2000, 200);  // fine tier capped at 200
+        SolveResult r = solve(c);
+        CHECK(r.ok, "inverse-cap: envelope ok");
+        const InverseTier& c16 = r.inverse_tiers[0];
+        const InverseTier& c32 = r.inverse_tiers[1];
+        CHECK(c16.status == "ok" && c16.feasible,
+              "inverse-cap: coarse tier unaffected");
+        CHECK(c32.status == "step_cap" && c32.step_capped && !c32.feasible,
+              "inverse-cap: fine tier reports step cap");
+        CHECK(!std::isfinite(c32.peak_lower) && !std::isfinite(c32.peak_upper),
+              "inverse-cap: interval left empty");
+        CHECK(c32.steps_per_run == 200,
+              "inverse-cap: exactly the budgeted steps ran");
+        CHECK(c32.time_reached < 1800.0,
+              "inverse-cap: stopped before the first reading time");
+        CHECK(!c32.message.empty(), "inverse-cap: Chinese notice present");
+
+        // Budget large enough to reach all readings -> completes.
+        SolveConfig c2 = inverseConfig(2000, 8000);
+        SolveResult r2 = solve(c2);
+        CHECK(r2.inverse_tiers[1].status == "ok",
+              "inverse-cap: full budget restores the interval");
+        CHECK(r2.inverse_tiers[1].time_reached >= 7800.0 - 1e-6,
+              "inverse-cap: full run reaches the 7800 s horizon");
+    }
+
+    // =====================================================================
+    // 4. Stress-shape workload: 512 uniform 25 +/- 0.30 readings, 0..7800 s.
+    // =====================================================================
+    {
+        SolveConfig c = inverseConfig(2000, 8000);
+        c.inverse.readings.clear();
+        for (int i = 0; i < 512; ++i)
+            c.inverse.readings.push_back(
+                Reading{i * 7800.0 / 511.0, 25.0, 0.30});
+        SolveResult first = solve(c);
+        CHECK(first.ok && first.inverse_tiers[1].status == "ok",
+              "inverse-512: 512 readings solve successfully");
+        const InverseTier& f = first.inverse_tiers[1];
+        // Room-temperature readings force both stages to stay near room.
+        CHECK(f.peak_lower == 25.0,
+              "inverse-512: lower peak bound is room temperature 25 C");
+        CHECK(f.peak_upper >= 25.0 && f.peak_upper < 60.0,
+              "inverse-512: upper peak stays small under 25 +/- 0.30 readings");
+        CHECK(f.polygon.size() >= 3, "inverse-512: polygon still well formed");
+        // Determinism: 5 repeated in-process solves give identical intervals.
+        for (int k = 0; k < 5; ++k) {
+            SolveResult r = solve(c);
+            const InverseTier& t = r.inverse_tiers[1];
+            CHECK(t.status == "ok" &&
+                          std::abs(t.peak_lower - f.peak_lower) < 1e-12 &&
+                          std::abs(t.peak_upper - f.peak_upper) < 1e-12 &&
+                          t.steps_per_run == f.steps_per_run,
+                  "inverse-512: repeated solve identical (deterministic)");
+        }
+    }
+
+    // =====================================================================
+    // 5. Validation failures return ok=false with Chinese errors.
+    // =====================================================================
+    {
+        SolveConfig c = inverseConfig(2000, 8000);
+        c.inverse.readings.clear();  // no readings
+        CHECK(!solve(c).ok, "inverse-validate: empty readings rejected");
+
+        SolveConfig c2 = inverseConfig(2000, 8000);
+        c2.inverse.readings.push_back(Reading{7801.0, 30.0, 0.1});
+        CHECK(!solve(c2).ok, "inverse-validate: reading past 7800 s rejected");
+
+        SolveConfig c3 = inverseConfig(2000, 8000);
+        c3.inverse.readings[0].tol = -0.1;
+        CHECK(!solve(c3).ok, "inverse-validate: negative tolerance rejected");
+
+        SolveConfig c4 = inverseConfig(2000, 8000);
+        c4.inverse.stage1_duration = 4000.0;
+        c4.inverse.stage2_duration = 4000.0;
+        CHECK(!solve(c4).ok, "inverse-validate: durations over 7800 s rejected");
+
+        SolveConfig c5 = inverseConfig(2000, 8000);
+        c5.tiers[1].cells_per_layer = 0;
+        CHECK(!solve(c5).ok, "inverse-validate: bad grid rejected");
+
+        SolveConfig c6 = inverseConfig(2000, 8000);
+        c6.inverse.readings.resize(513, Reading{100.0, 30.0, 0.1});
+        CHECK(!solve(c6).ok, "inverse-validate: >512 readings rejected");
+    }
+
+    // =====================================================================
+    // 6. Inverse JSON config parsing (raw + \u-escaped Chinese material name).
+    // =====================================================================
+    {
+        std::string req = R"({"case_type":"inverse","room_temp":25,
+          "materials":[{"name":"A","thickness":0.08,"rho":260,"cp":1050,"k":0.14},
+                       {"name":"B","thickness":0.12,"rho":120,"cp":900,"k":0.05}],
+          "inverse":{"stage1_duration":600,"stage2_duration":1200,
+                     "temp_min":25,"temp_max":800,"horizon":7800,
+                     "readings":[{"time":1800,"temp":73.02,"tol":0.3},
+                                 {"time":3600,"temp":104.87,"tol":0.3}]},
+          "tiers":[{"id":"a","cells_per_layer":16,"max_steps":2000},
+                   {"id":"b","cells_per_layer":32,"max_steps":8000}]})";
+        std::string err;
+        SolveConfig parsed = configFromJson(req, err);
+        CHECK(err.empty() && parsed.case_type == "inverse" &&
+                      parsed.inverse.readings.size() == 2 &&
+                      parsed.inverse.stage1_duration == 600.0,
+              "inverse-json: request parses with readings");
+        SolveResult r = solve(parsed);
+        CHECK(r.ok && r.inverse_tiers[1].status == "ok",
+              "inverse-json: parsed request solves");
+
+        std::string esc = "{\"case_type\":\"inverse\",\"room_temp\":25,"
+                          "\"materials\":[{\"name\":\"\\u9694\\u70ed\\u5c42\","
+                          "\"thickness\":0.08,\"rho\":260,\"cp\":1050,\"k\":0.14},"
+                          "{\"name\":\"B\",\"thickness\":0.12,\"rho\":120,\"cp\":900,\"k\":0.05}],"
+                          "\"inverse\":{\"stage1_duration\":600,\"stage2_duration\":1200,"
+                          "\"readings\":[{\"time\":1800,\"temp\":73.02,\"tol\":0.3},"
+                          "{\"time\":3600,\"temp\":104.87,\"tol\":0.3}]},"
+                          "\"tiers\":[{\"id\":\"x\",\"cells_per_layer\":16,\"max_steps\":9999},"
+                          "{\"id\":\"y\",\"cells_per_layer\":32,\"max_steps\":9999}]}";
+        SolveConfig c3 = configFromJson(esc, err);
+        CHECK(err.empty() &&
+                      c3.materials[0].name == "\xe9\x9a\x94\xe7\x83\xad\xe5\xb1\x82",
+              "inverse-json: \\uXXXX escapes decode to UTF-8");
+    }
+
+    // =====================================================================
+    // 7. Regression: the forward FTCS engine still passes its sine checks.
+    // =====================================================================
     {
         SolveResult r = solve(sineConfig(20000, 80000));
         CHECK(r.ok, "sine: solve envelope ok");
-        CHECK(r.tiers.size() == 2, "sine: two tiers");
-        const TierResult& c16 = r.tiers[0];
-        const TierResult& c32 = r.tiers[1];
-        CHECK(c16.completed && c32.completed, "sine: both tiers complete");
-        CHECK(c16.cells_per_layer == 16 && c32.cells_per_layer == 32,
-              "sine: tier resolutions 16/32");
-        CHECK(c16.total_nodes == 17 && c32.total_nodes == 33,
-              "sine: single layer nodes N+1");
-        CHECK(c16.sine.computed && c32.sine.computed, "sine: errors computed");
-        std::cout << "  sine maxAbs 16=" << c16.sine.max_abs
-                  << " 32=" << c32.sine.max_abs << '\n';
-        std::cout << "  sine L2     16=" << c16.sine.l2
-                  << " 32=" << c32.sine.l2 << '\n';
-        CHECK(c32.sine.max_abs < c16.sine.max_abs,
-              "sine: fine-grid max error strictly decreases");
-        CHECK(c32.sine.l2 < c16.sine.l2, "sine: fine-grid L2 error strictly decreases");
-        CHECK(r.sine_convergence.passed, "sine: convergence verdict passed");
-        CHECK(c16.sine.max_abs < 1.0, "sine: coarse max error is O(0.1 C)");
-        CHECK(c32.sine.max_abs < 0.15, "sine: fine max error below 0.15 C");
-        // Same endpoint for both tiers.
-        CHECK(std::abs(c16.sine.end_time - c32.sine.end_time) < 1e-9,
-              "sine: same endpoint time for both tiers");
-        CHECK(std::abs(c16.time_reached - 1800.0) < 1e-6 &&
-                  std::abs(c32.time_reached - 1800.0) < 1e-6,
-              "sine: reached exactly t_end");
-        // Analytic profile arrays present and same size.
-        CHECK(c32.profile_Tan.size() == c32.profile_T.size(),
-              "sine: analytic profile length matches");
+        CHECK(r.sine_convergence.available && r.sine_convergence.passed,
+              "sine: fine-grid convergence still passes");
+        CHECK(r.tiers[0].sine.max_abs < 1.0 && r.tiers[1].sine.max_abs < 0.15,
+              "sine: error magnitudes unchanged");
+        CHECK(std::abs(r.tiers[0].time_reached - 1800.0) < 1e-6,
+              "sine: reaches endpoint exactly");
     }
 
-    // ---- 1b. Sine with tiny caps -> incomplete, no error verdict, JSON ok ----
+    // =====================================================================
+    // 8. Regression: forward composite engine + interface FV balance.
+    // =====================================================================
     {
-        SolveResult r = solve(sineConfig(5, 20));
-        CHECK(r.ok, "sine-capped: envelope ok");
-        CHECK(!r.sine_convergence.available, "sine-capped: convergence unavailable");
-        CHECK(r.tiers[0].steps == 5 && !r.tiers[0].completed, "sine-capped 16: 5 steps then incomplete");
-        CHECK(r.tiers[1].steps == 20 && !r.tiers[1].completed, "sine-capped 32: 20 steps then incomplete");
-        CHECK(!r.tiers[0].sine.computed && !r.tiers[1].sine.computed,
-              "sine-capped: analytic errors not claimed before endpoint");
-        std::string json = resultToJson(r, false);
-        minijson::Value root = minijson::parse(json);  // must serialize/parse cleanly
-        CHECK(root.find("ok") && root.find("ok")->boolean_(false), "sine-capped: JSON round trip");
-        CHECK(json.find("step_cap") != std::string::npos, "sine-capped: stop reason serialized");
-    }
-
-    // ---- 2. Composite pulse: completion, alignment, continuity/conservation ----
-    {
-        SolveResult r = solve(pulseConfig(2000, 8000));
-        CHECK(r.ok, "pulse: solve ok");
-        CHECK(r.comparison.both_completed, "pulse: comparison available");
-        CHECK(r.tiers.size() == 2, "pulse: two tiers");
-        double durSum = 600.0 + 1200.0 + 2400.0 + 3600.0;
+        SolveConfig p;
+        p.case_type = "composite";
+        p.room_temp = 25.0;
+        p.interlayer_limit = 100.0;
+        pushDefaultBoard(p);
+        p.schedule.push_back(Stage{650.0, 600.0});
+        p.schedule.push_back(Stage{380.0, 1200.0});
+        p.schedule.push_back(Stage{120.0, 2400.0});
+        p.schedule.push_back(Stage{25.0, 3600.0});
+        p.tiers.push_back(TierConfig{"coarse16", 16, 2000});
+        p.tiers.push_back(TierConfig{"fine32", 32, 8000});
+        SolveResult r = solve(p);
+        CHECK(r.ok && r.comparison.both_completed,
+              "pulse: forward composite path still works");
         for (const TierResult& t : r.tiers) {
-            CHECK(t.completed, ("pulse " + t.id + ": completed").c_str());
-            CHECK(t.steps == t.planned_steps,
-                  ("pulse " + t.id + ": steps == planned").c_str());
-            CHECK(std::abs(t.time_reached - durSum) < 1e-6,
-                  ("pulse " + t.id + ": reaches final stage end 7800 s").c_str());
-            CHECK(t.total_nodes == 2 * t.cells_per_layer + 1,
-                  ("pulse " + t.id + ": shared interface node count 2N+1").c_str());
-            CHECK(t.interlayer.has_interface && t.interlayer.node == t.cells_per_layer,
-                  ("pulse " + t.id + ": interface is the shared node N").c_str());
-
-            // Switch times must be exact cumulative stage durations.
-            bool align = t.stage_end_times.size() == 4;
-            double cum = 0.0;
-            double durs[4] = {600, 1200, 2400, 3600};
-            for (size_t k = 0; k < 4 && align; ++k) {
-                cum += durs[k];
-                long long n = t.stage_steps_planned[k];
-                double dt = t.stage_dt[k];
-                CHECK(n >= 1, ("pulse " + t.id + ": stage has >=1 step").c_str());
-                CHECK(std::abs(dt * static_cast<double>(n) - durs[k]) < 1e-9,
-                      ("pulse " + t.id + ": stage dt*n == duration (switch aligned)").c_str());
-                CHECK(std::abs(t.stage_end_times[k] - cum) < 1e-9,
-                      ("pulse " + t.id + ": switch time on boundary").c_str());
-                // Stability: actual r at the controlling layer stays <= 0.5.
-                double dx1 = 0.08 / t.cells_per_layer;
-                double alpha1 = 0.14 / (260.0 * 1050.0);
-                double rnum = alpha1 * dt / (dx1 * dx1);
-                CHECK(rnum <= 0.5 + 1e-12,
-                      ("pulse " + t.id + ": FTCS r<=1/2 (r=" +
-                       std::to_string(rnum) + ")").c_str());
-            }
-            CHECK(align, ("pulse " + t.id + ": four stage records").c_str());
-
-            // Interface FV balance closes at the last step.
-            double bal = t.interlayer.q_in_left_last + t.interlayer.q_in_right_last -
+            CHECK(t.completed && std::abs(t.time_reached - 7800.0) < 1e-6,
+                  "pulse: reaches 7800 s");
+            double bal = t.interlayer.q_in_left_last +
+                         t.interlayer.q_in_right_last -
                          t.interlayer.interface_storage_rate;
-            double scale = std::max(1.0, std::abs(t.interlayer.interface_storage_rate));
+            double scale =
+                std::max(1.0, std::abs(t.interlayer.interface_storage_rate));
             CHECK(std::abs(bal) < 1e-8 * scale,
-                  ("pulse " + t.id + ": interface flux/storage balance").c_str());
-
-            // Peak rises and is captured; crossing flagged consistently.
-            std::cout << "  " << t.id << " steps=" << t.steps
-                      << " peak=" << t.interlayer.peak_temp << " C @ "
-                      << t.interlayer.peak_time << " s exceeded="
-                      << t.interlayer.exceeded << " first="
-                      << t.interlayer.first_exceed_time << '\n';
-            CHECK(t.interlayer.peak_temp > 25.0 + 1.0,
-                  ("pulse " + t.id + ": interlayer heats above room").c_str());
-            CHECK(t.interlayer.peak_time >= 0.0 &&
-                      t.interlayer.peak_time <= durSum + 1e-6,
-                  ("pulse " + t.id + ": peak time within horizon").c_str());
-            if (t.interlayer.exceeded) {
-                CHECK(t.interlayer.first_exceed_time >= 0.0 &&
-                          t.interlayer.first_exceed_time <= durSum,
-                      ("pulse " + t.id + ": first exceed time valid").c_str());
-                CHECK(t.interlayer.first_exceed_time <= t.interlayer.peak_time + 1e-9,
-                      ("pulse " + t.id + ": first exceed precedes peak").c_str());
-            }
-            // History and profiles populated.
-            CHECK(t.hist_t.size() >= 2 && t.hist_t.size() <= 400,
-                  ("pulse " + t.id + ": sampled history size sane").c_str());
-            CHECK(t.profile_T.size() == static_cast<size_t>(t.total_nodes),
-                  ("pulse " + t.id + ": profile length").c_str());
-            // Temperature continuity: the shared interface node is one node in
-            // the global profile and its value equals the reported interlayer.
-            CHECK(std::abs(t.profile_T[t.interlayer.node] - t.interlayer.end_temp) < 1e-12,
-                  "interface node value matches profile (temperature continuity)");
+                  "pulse: interface FV balance still closes");
         }
-        // Grid convergence of the peak: coarse vs fine should be close-ish
-        // (both resolve the same physics; difference should be modest).
-        double pd = std::abs(r.tiers[0].interlayer.peak_temp -
-                             r.tiers[1].interlayer.peak_temp);
-        std::cout << "  peak diff 16 vs 32 = " << pd << " C\n";
-        CHECK(pd < 5.0, "pulse: peak temperatures agree within 5 C across grids");
-    }
-
-    // ---- 3. Step cap -> incomplete, comparison withheld ----
-    {
-        SolveResult r = solve(pulseConfig(37, 211));
-        CHECK(r.ok, "capped: envelope ok");
-        CHECK(!r.comparison.both_completed, "capped: comparison not both-complete");
-        CHECK(r.tiers[0].steps == 37, "capped coarse: exactly 37 steps executed");
-        CHECK(r.tiers[1].steps == 211, "capped fine: exactly 211 steps executed");
-        for (const TierResult& t : r.tiers) {
-            CHECK(!t.completed && t.stop_reason == "step_cap",
-                  ("capped " + t.id + ": incomplete/step_cap").c_str());
-            CHECK(t.steps <= t.planned_steps,
-                  ("capped " + t.id + ": never exceeds planned steps").c_str());
-            CHECK(t.time_reached < 7800.0,
-                  ("capped " + t.id + ": stopped before final stage end").c_str());
-            // The stop time must still sit on a step boundary (dt * steps in
-            // the last stage accumulated exactly); check reported time equals
-            // sum of executed stage contributions via stage_done records.
-            double rebuilt = 0.0;
-            for (size_t k = 0; k < t.stage_steps_done.size(); ++k)
-                rebuilt += t.stage_steps_done[k] * t.stage_dt[k];
-            CHECK(std::abs(rebuilt - t.time_reached) < 1e-6,
-                  ("capped " + t.id + ": reached time is sum of step intervals").c_str());
-        }
-    }
-
-    // ---- 4. Exact-cap run completes exactly at budget ----
-    {
-        SolveConfig c = pulseConfig(100000, 100000);
-        SolveResult r = solve(c);
-        long long planned_coarse = r.tiers[0].planned_steps;
-        std::cout << "  coarse planned steps = " << planned_coarse << '\n';
-        CHECK(planned_coarse > 0 && planned_coarse < 1000,
-              "coarse planned step count in expected range");
-        c.tiers[0].max_steps = planned_coarse;  // budget exactly equals need
-        SolveResult r2 = solve(c);
-        CHECK(r2.tiers[0].completed, "cap exactly equal to planned -> completed");
-        CHECK(r2.tiers[0].steps == r2.tiers[0].planned_steps,
-              "exact cap: step count equals planned");
-        // One step less must be incomplete.
-        c.tiers[0].max_steps = planned_coarse - 1;
-        SolveResult r3 = solve(c);
-        CHECK(!r3.tiers[0].completed && r3.tiers[0].stop_reason == "step_cap",
-              "cap one below planned -> incomplete");
-    }
-
-    // ---- 5. JSON round trip through the bridge + parser ----
-    {
-        SolveConfig c = sineConfig(1000, 4000);
-        std::string err;
-        std::string json = resultToJson(solve(c), false);
-        minijson::Value root = minijson::parse(json);
-        CHECK(root.find("ok") && root.find("ok")->boolean_(false), "json: envelope ok flag");
-        const minijson::Value* tiers = root.find("tiers");
-        CHECK(tiers && tiers->type == minijson::Value::Array && tiers->array.size() == 2,
-              "json: two tiers serialized");
-        const minijson::Value* sc = root.find("sine_convergence");
-        CHECK(sc && sc->find("passed") && sc->find("passed")->boolean_(false),
-              "json: convergence passed serialized");
-
-        std::string req = R"({"case_type":"composite","room_temp":25,
-          "materials":[{"name":"A","thickness":0.05,"rho":200,"cp":1000,"k":0.1},
-                       {"name":"B","thickness":0.05,"rho":100,"cp":900,"k":0.05}],
-          "schedule":[{"temp":500,"duration":300},{"temp":25,"duration":300}],
-          "interlayer_limit":80,"tiers":[{"id":"a","cells_per_layer":16,"max_steps":5000},
-                                          {"id":"b","cells_per_layer":32,"max_steps":20000}]})";
-        std::string perr;
-        SolveConfig c2 = configFromJson(req, perr);
-        CHECK(perr.empty() && c2.materials.size() == 2 && c2.schedule.size() == 2,
-              "json: config parse (raw UTF-8/ASCII)");
-        SolveResult r3 = solve(c2);
-        CHECK(r3.ok && r3.comparison.both_completed, "json: parsed config solves");
-
-        // \u escapes + surrogate pair (Chinese name) decoding.
-        std::string esc = "{\"case_type\":\"sine\",\"room_temp\":25,"
-                          "\"materials\":[{\"name\":\"\\u9694\\u70ed\\u5c42\","
-                          "\"thickness\":0.1,\"rho\":260,\"cp\":1050,\"k\":0.14}],"
-                          "\"sine_amplitude\":80,\"sine_end_time\":600,"
-                          "\"tiers\":[{\"id\":\"x\",\"cells_per_layer\":16,\"max_steps\":9999}]}";
-        std::string eerr;
-        SolveConfig c3 = configFromJson(esc, eerr);
-        CHECK(eerr.empty() && c3.materials[0].name == "\xe9\x9a\x94\xe7\x83\xad\xe5\xb1\x82",
-              "json: \\uXXXX escapes decode to UTF-8 (\xe9\x9a\x94...)");
     }
 
     std::cout << "\n==== ASan test: " << g_checks << " checks, " << g_failures

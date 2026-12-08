@@ -69,6 +69,8 @@ body {
 
 /* ---------- sample tabs ---------- */
 .sample-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+.sample-tabs-3 { grid-template-columns: 1fr 1fr 1fr; }
+.sample-tabs-3 .sample-tab { font-size: 12.5px; padding: 9px 6px; }
 .sample-tab {
   border: 1px solid var(--line); background: #f8fafc; border-radius: 10px;
   padding: 10px 8px; cursor: pointer; font-size: 14px; font-weight: 700; color: var(--ink-2);
@@ -124,6 +126,13 @@ input[type="number"]:focus, select:focus { outline: 2px solid var(--brand-soft);
 .schedule-summary { font-size: 12px; color: var(--ink-2); margin-top: 8px; }
 .schedule-summary strong { color: var(--brand); font-family: var(--mono); }
 .align-note { color: var(--ok); font-weight: 600; }
+
+/* inverse reading table */
+.reading-table input { padding: 6px 7px; font-size: 12.5px; min-width: 0; }
+.reading-table .in-rd-time { width: 86px; }
+.reading-table .in-rd-temp, .reading-table .in-rd-tol { width: 78px; }
+.metric-wide { grid-column: 1 / -1; }
+.metric .m-v.peak-interval { color: var(--brand); font-size: 16px; }
 
 .actions { display: flex; gap: 10px; margin-top: 6px; }
 .btn-primary {

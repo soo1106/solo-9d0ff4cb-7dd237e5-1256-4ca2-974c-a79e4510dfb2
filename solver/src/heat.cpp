@@ -93,6 +93,29 @@ SolveConfig configFromJson(const std::string& text, std::string& err) {
                 cfg.tiers.push_back(tc);
             }
         }
+        if (const minijson::Value* inv = root.find("inverse");
+            inv && inv->type == minijson::Value::Object) {
+            if (const minijson::Value* x = inv->find("stage1_duration"))
+                cfg.inverse.stage1_duration = x->num(cfg.inverse.stage1_duration);
+            if (const minijson::Value* x = inv->find("stage2_duration"))
+                cfg.inverse.stage2_duration = x->num(cfg.inverse.stage2_duration);
+            if (const minijson::Value* x = inv->find("temp_min"))
+                cfg.inverse.temp_min = x->num(cfg.inverse.temp_min);
+            if (const minijson::Value* x = inv->find("temp_max"))
+                cfg.inverse.temp_max = x->num(cfg.inverse.temp_max);
+            if (const minijson::Value* x = inv->find("horizon"))
+                cfg.inverse.horizon = x->num(cfg.inverse.horizon);
+            if (const minijson::Value* rd = inv->find("readings");
+                rd && rd->type == minijson::Value::Array) {
+                for (const minijson::Value& rv : rd->array) {
+                    Reading r;
+                    if (const minijson::Value* x = rv.find("time")) r.time_s = x->num();
+                    if (const minijson::Value* x = rv.find("temp")) r.temp = x->num();
+                    if (const minijson::Value* x = rv.find("tol")) r.tol = x->num();
+                    cfg.inverse.readings.push_back(r);
+                }
+            }
+        }
     } catch (const std::exception& e) {
         err = std::string("JSON 解析失败: ") + e.what();
     }
@@ -392,8 +415,256 @@ TierResult solveTier(const SolveConfig& cfg, const TierConfig& tc) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Top-level solve + aggregation
+// Inverse engine: recover the bounds of the two missing constant hot-face
+// stages from interlayer temperature readings.
+//
+// Linearity of the heat equation (constant properties, Dirichlet boundaries)
+// gives, with excess temperature u = T - room:
+//   u_if(t) = g1(t) * x1 + g2(t) * x2,   x_i = T_i - room,
+// where g1/g2 are the interface responses to unit hot-face pulses applied
+// only during stage 1 / stage 2 (two forward FTCS runs per tier). Every
+// reading is thus a strip  low <= a*x1+b*x2 <= high  in the (x1, x2) plane;
+// the box 25..800 degC clipped by all strips is the convex feasible polygon,
+// and the hot-face peak max(T1, T2) attains its extrema at polygon vertices.
 // ---------------------------------------------------------------------------
+
+namespace {
+
+// Half-plane Sutherland-Hodgman clip: keep points with a*x + b*y <= c.
+std::vector<Point2> clipHalfPlane(const std::vector<Point2>& poly,
+                                  double a, double b, double c) {
+    std::vector<Point2> out;
+    const double eps = 1e-12 * std::max(1.0, std::abs(c));
+    auto inside = [&](const Point2& p) { return a * p.x + b * p.y <= c + eps; };
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const Point2& p1 = poly[(i + poly.size() - 1) % poly.size()];
+        const Point2& p2 = poly[i];
+        const double f1 = a * p1.x + b * p1.y - c;
+        const double f2 = a * p2.x + b * p2.y - c;
+        const bool in1 = inside(p1);
+        const bool in2 = inside(p2);
+        if (in2) {
+            if (!in1) {
+                const double t = f1 / (f1 - f2);
+                out.push_back({p1.x + t * (p2.x - p1.x),
+                               p1.y + t * (p2.y - p1.y)});
+            }
+            out.push_back(p2);
+        } else if (in1) {
+            const double t = f1 / (f1 - f2);
+            out.push_back({p1.x + t * (p2.x - p1.x),
+                           p1.y + t * (p2.y - p1.y)});
+        }
+    }
+    return out;
+}
+
+struct CoeffRun {
+    std::vector<double> times;  // step-boundary times, size steps+1
+    std::vector<double> vals;   // interface excess temperature at those times
+    long long steps = 0;
+    double time_reached = 0.0;
+    bool cap_hit = false;
+    double dt_stab = 0.0;
+    double dt_target = 0.0;
+};
+
+// One unit-pulse coefficient simulation. stage_indicator selects which stage
+// carries the unit Dirichlet value (0 -> stage 1, 1 -> stage 2); all other
+// boundaries stay at zero excess. Honors the per-tier total step budget.
+CoeffRun coefficientRun(const SolveConfig& cfg, const TierConfig& tc,
+                        int stage_indicator) {
+    CoeffRun cr;
+    const InverseConfig& ic = cfg.inverse;
+    const int N = tc.cells_per_layer;
+    const int M = static_cast<int>(cfg.materials.size());
+    std::vector<double> dx(M);
+    std::vector<int> base(M);
+    for (int i = 0; i < M; ++i) {
+        dx[i] = cfg.materials[i].thickness / N;
+        if (i > 0) base[i] = base[i - 1] + N;
+    }
+    const int total_nodes = M * N + 1;
+    const int if_node = base[1];
+
+    double dt_stab = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < M; ++i) {
+        const double alpha = cfg.materials[i].alpha();
+        dt_stab = std::min(dt_stab, dx[i] * dx[i] / (2.0 * alpha));
+    }
+    std::vector<double> if_C(M - 1, 0.0);
+    for (int i = 1; i < M; ++i) {
+        const Material& ml = cfg.materials[i - 1];
+        const Material& mr = cfg.materials[i];
+        if_C[i - 1] = 0.5 * (ml.rho * ml.cp * dx[i - 1] +
+                             mr.rho * mr.cp * dx[i]);
+        const double g = ml.k / dx[i - 1] + mr.k / dx[i];
+        dt_stab = std::min(dt_stab, if_C[i - 1] / g);
+    }
+    cr.dt_stab = dt_stab;
+    cr.dt_target = cfg.cfl_safety * dt_stab;
+
+    struct Plan { double hot; double dt; long long n; };
+    const double durs[3] = {ic.stage1_duration, ic.stage2_duration,
+                            ic.horizon - ic.stage1_duration - ic.stage2_duration};
+    std::vector<Plan> plans;
+    for (int s = 0; s < 3; ++s) {
+        if (!(durs[s] > 0.0)) continue;  // omit a zero-length final stage
+        const long long n = std::max(
+            1LL, static_cast<long long>(std::ceil(durs[s] / cr.dt_target - 1e-10)));
+        plans.push_back({(s == stage_indicator ? 1.0 : 0.0), durs[s] / n, n});
+    }
+
+    std::vector<double> T(total_nodes, 0.0);
+    std::vector<double> Tnew(total_nodes, 0.0);
+    cr.times.push_back(0.0);
+    cr.vals.push_back(T[if_node]);
+
+    long long steps_used = 0;
+    double t = 0.0;
+    for (const Plan& p : plans) {
+        if (steps_used >= tc.max_steps) { cr.cap_hit = true; break; }
+        T[0] = p.hot;
+        T[total_nodes - 1] = 0.0;
+        for (long long done = 0; done < p.n; ++done) {
+            if (steps_used >= tc.max_steps) { cr.cap_hit = true; break; }
+            Tnew = T;
+            for (int i = 0; i < M; ++i) {
+                const double r =
+                    cfg.materials[i].alpha() * p.dt / (dx[i] * dx[i]);
+                for (int j = 1; j < N; ++j) {
+                    const int g = base[i] + j;
+                    Tnew[g] = T[g] + r * (T[g - 1] - 2.0 * T[g] + T[g + 1]);
+                }
+            }
+            for (int i = 1; i < M; ++i) {
+                const int g = base[i];
+                const double ql = (cfg.materials[i - 1].k / dx[i - 1]) *
+                                  (T[g - 1] - T[g]);
+                const double qr = (cfg.materials[i].k / dx[i]) *
+                                  (T[g + 1] - T[g]);
+                Tnew[g] = T[g] + p.dt * (ql + qr) / if_C[i - 1];
+            }
+            Tnew[0] = p.hot;
+            Tnew[total_nodes - 1] = 0.0;
+            T.swap(Tnew);
+            ++steps_used;
+            t += p.dt;
+            cr.times.push_back(t);
+            cr.vals.push_back(T[if_node]);
+        }
+    }
+    cr.steps = steps_used;
+    cr.time_reached = t;
+    return cr;
+}
+
+// Linear interpolation of the sampled step-grid response at time tr.
+double interpResponse(const CoeffRun& cr, double tr) {
+    const auto& ts = cr.times;
+    const auto& vs = cr.vals;
+    if (tr <= ts.front()) return vs.front();
+    if (tr >= ts.back()) return vs.back();
+    size_t lo = 0, hi = ts.size() - 1;
+    while (hi - lo > 1) {
+        const size_t mid = (lo + hi) / 2;
+        if (ts[mid] <= tr) lo = mid;
+        else hi = mid;
+    }
+    const double w = (tr - ts[lo]) / (ts[hi] - ts[lo]);
+    return vs[lo] * (1.0 - w) + vs[hi] * w;
+}
+
+InverseTier runInverseTier(const SolveConfig& cfg, const TierConfig& tc) {
+    InverseTier out;
+    auto wall0 = std::chrono::steady_clock::now();
+    out.id = tc.id;
+    out.cells_per_layer = tc.cells_per_layer;
+    out.total_nodes = static_cast<int>(cfg.materials.size()) * tc.cells_per_layer + 1;
+    out.max_steps = tc.max_steps;
+    out.status = "ok";
+
+    const CoeffRun r1 = coefficientRun(cfg, tc, 0);
+    const CoeffRun r2 = coefficientRun(cfg, tc, 1);
+    out.steps_per_run = r1.steps;
+    out.time_reached = std::min(r1.time_reached, r2.time_reached);
+    out.dt_stab_limit = r1.dt_stab;
+    out.dt_target = r1.dt_target;
+
+    // Both coefficient runs share one step plan, so they stop together.
+    if (r1.cap_hit || r2.cap_hit) {
+        for (const Reading& rd : cfg.inverse.readings) {
+            if (rd.time_s > out.time_reached + 1e-9) {
+                out.step_capped = true;
+                out.status = "step_cap";
+                out.message = "步数上限 " + std::to_string(tc.max_steps) +
+                              " 已耗尽，仍有读数（t=" +
+                              std::to_string(rd.time_s) +
+                              " s）未算到，峰温区间留空";
+                out.elapsed_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - wall0).count();
+                return out;
+            }
+        }
+    }
+
+    // Feasible polygon in excess-temperature plane (x1, x2) = (T1-room, T2-room).
+    const double xlo = cfg.inverse.temp_min - cfg.room_temp;
+    const double xhi = cfg.inverse.temp_max - cfg.room_temp;
+    std::vector<Point2> poly = {{xlo, xlo}, {xhi, xlo}, {xhi, xhi}, {xlo, xhi}};
+    for (const Reading& rd : cfg.inverse.readings) {
+        const double a = interpResponse(r1, rd.time_s);
+        const double b = interpResponse(r2, rd.time_s);
+        const double low = rd.temp - rd.tol - cfg.room_temp;
+        const double high = rd.temp + rd.tol - cfg.room_temp;
+        poly = clipHalfPlane(poly, a, b, high);
+        if (poly.empty()) break;
+        poly = clipHalfPlane(poly, -a, -b, -low);
+        if (poly.empty()) break;
+    }
+    if (poly.empty()) {
+        out.feasible = false;
+        out.status = "infeasible";
+        out.message = "读数互不相容：在 25..800 ℃ 范围内不存在能同时满足全部"
+                      "夹层读数的两段热面温度，峰温区间留空";
+        out.elapsed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - wall0).count();
+        return out;
+    }
+
+    out.feasible = true;
+    double x1min = std::numeric_limits<double>::infinity();
+    double x1max = -std::numeric_limits<double>::infinity();
+    double x2min = std::numeric_limits<double>::infinity();
+    double x2max = -std::numeric_limits<double>::infinity();
+    double pkmin = std::numeric_limits<double>::infinity();
+    double pkmax = -std::numeric_limits<double>::infinity();
+    out.polygon.reserve(poly.size());
+    for (const Point2& p : poly) {
+        x1min = std::min(x1min, p.x);
+        x1max = std::max(x1max, p.x);
+        x2min = std::min(x2min, p.y);
+        x2max = std::max(x2max, p.y);
+        pkmin = std::min(pkmin, std::max(p.x, p.y));
+        pkmax = std::max(pkmax, std::max(p.x, p.y));
+        // Back to actual degC coordinates for the UI.
+        out.polygon.push_back({p.x + cfg.room_temp, p.y + cfg.room_temp});
+    }
+    out.t1_lower = x1min + cfg.room_temp;
+    out.t1_upper = x1max + cfg.room_temp;
+    out.t2_lower = x2min + cfg.room_temp;
+    out.t2_upper = x2max + cfg.room_temp;
+    out.peak_lower = pkmin + cfg.room_temp;
+    out.peak_upper = pkmax + cfg.room_temp;
+    out.elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - wall0).count();
+    return out;
+}
+
+}  // namespace
 
 SolveResult solve(const SolveConfig& cfg) {
     SolveResult res;
@@ -448,8 +719,68 @@ SolveResult solve(const SolveConfig& cfg) {
             return res;
         }
         res.target_end_time = cfg.sine_end_time;
+    } else if (cfg.case_type == "inverse") {
+        if (cfg.materials.size() != 2) {
+            res.error = "反求样例沿用默认双层板，materials 须恰好 2 层";
+            return res;
+        }
+        const InverseConfig& ic = cfg.inverse;
+        if (!(positiveFinite(ic.stage1_duration) &&
+              positiveFinite(ic.stage2_duration))) {
+            res.error = "两段热面恒温时长都必须为正数";
+            return res;
+        }
+        if (ic.stage1_duration + ic.stage2_duration > ic.horizon + 1e-9) {
+            res.error = "两段时长合计不得超过观测窗口 " +
+                        std::to_string(ic.horizon) + " 秒";
+            return res;
+        }
+        if (!(ic.horizon > 0.0)) {
+            res.error = "观测窗口时长必须为正数";
+            return res;
+        }
+        if (!(ic.temp_min >= 0.0 && ic.temp_max > ic.temp_min &&
+              ic.temp_max <= 1.0e5)) {
+            res.error = "热面恒温温度上下限非法（要求 0 <= min < max）";
+            return res;
+        }
+        if (ic.readings.empty() || ic.readings.size() > 512) {
+            res.error = "夹层读数数量须在 1..512 条之间";
+            return res;
+        }
+        for (const Reading& rd : ic.readings) {
+            if (!std::isfinite(rd.time_s) || rd.time_s < 0.0 ||
+                rd.time_s > ic.horizon + 1e-9) {
+                res.error = "读数时刻须在停炉后 0.." +
+                            std::to_string(ic.horizon) + " 秒内";
+                return res;
+            }
+            if (!std::isfinite(rd.temp)) {
+                res.error = "读数温度须为有限数";
+                return res;
+            }
+            if (!std::isfinite(rd.tol) || rd.tol < 0.0) {
+                res.error = "读数允许误差须为非负数";
+                return res;
+            }
+        }
+        res.target_end_time = ic.horizon;
     } else {
         res.error = "未知 case_type: " + cfg.case_type;
+        return res;
+    }
+
+    if (cfg.case_type == "inverse") {
+        res.inverse_input = cfg.inverse;
+        for (const TierConfig& tc : cfg.tiers) {
+            if (tc.cells_per_layer < 1 || tc.cells_per_layer > 1024 ||
+                tc.max_steps < 1) {
+                res.error = "档位格数/步数上限非法";
+                return res;
+            }
+            res.inverse_tiers.push_back(runInverseTier(cfg, tc));
+        }
+        res.ok = true;
         return res;
     }
 
@@ -632,6 +963,64 @@ std::string resultToJson(const SolveResult& res, bool pretty) {
     cc.object["rows"] = rows;
     root.object["comparison"] = cc;
 
+    // Inverse-case payload (only present for case_type == "inverse").
+    if (res.case_type == "inverse") {
+        minijson::Value inv_in = minijson::JObj();
+        const InverseConfig& ic = res.inverse_input;
+        inv_in.object["stage1_duration"] = minijson::JNum(ic.stage1_duration);
+        inv_in.object["stage2_duration"] = minijson::JNum(ic.stage2_duration);
+        inv_in.object["temp_min"] = minijson::JNum(ic.temp_min);
+        inv_in.object["temp_max"] = minijson::JNum(ic.temp_max);
+        inv_in.object["horizon"] = minijson::JNum(ic.horizon);
+        minijson::Value rdarr = minijson::JArr();
+        for (const Reading& rd : ic.readings) {
+            minijson::Value o = minijson::JObj();
+            o.object["time"] = minijson::JNum(rd.time_s);
+            o.object["temp"] = minijson::JNum(rd.temp);
+            o.object["tol"] = minijson::JNum(rd.tol);
+            rdarr.array.push_back(o);
+        }
+        inv_in.object["readings"] = rdarr;
+        root.object["inverse_input"] = inv_in;
+
+        minijson::Value itiers = minijson::JArr();
+        for (const InverseTier& it : res.inverse_tiers) {
+            minijson::Value o = minijson::JObj();
+            o.object["id"] = minijson::JStr(it.id);
+            o.object["cells_per_layer"] = minijson::JNum(it.cells_per_layer);
+            o.object["total_nodes"] = minijson::JNum(it.total_nodes);
+            o.object["feasible"] = minijson::JBool(it.feasible);
+            o.object["step_capped"] = minijson::JBool(it.step_capped);
+            o.object["status"] = minijson::JStr(it.status);
+            o.object["message"] = minijson::JStr(it.message);
+            o.object["steps_per_run"] = minijson::JNum(static_cast<double>(it.steps_per_run));
+            o.object["max_steps"] = minijson::JNum(static_cast<double>(it.max_steps));
+            o.object["time_reached"] = minijson::JNum(it.time_reached);
+            o.object["dt_stab_limit"] = minijson::JNum(it.dt_stab_limit);
+            o.object["dt_target"] = minijson::JNum(it.dt_target);
+            auto jnum_or_null = [](double v) {
+                return std::isfinite(v) ? minijson::JNum(v) : minijson::Value{};
+            };
+            o.object["peak_lower"] = jnum_or_null(it.peak_lower);
+            o.object["peak_upper"] = jnum_or_null(it.peak_upper);
+            o.object["t1_lower"] = jnum_or_null(it.t1_lower);
+            o.object["t1_upper"] = jnum_or_null(it.t1_upper);
+            o.object["t2_lower"] = jnum_or_null(it.t2_lower);
+            o.object["t2_upper"] = jnum_or_null(it.t2_upper);
+            minijson::Value poly = minijson::JArr();
+            for (const Point2& p : it.polygon) {
+                minijson::Value pt = minijson::JArr();
+                pt.array.push_back(minijson::JNum(p.x));
+                pt.array.push_back(minijson::JNum(p.y));
+                poly.array.push_back(pt);
+            }
+            o.object["polygon"] = poly;
+            o.object["elapsed_ms"] = minijson::JNum(it.elapsed_ms);
+            itiers.array.push_back(o);
+        }
+        root.object["inverse_tiers"] = itiers;
+    }
+
     return minijson::stringify(root, pretty);
 }
 
@@ -716,6 +1105,61 @@ int runBuiltinSelfTest() {
                   std::to_string(t.steps) + ", t=" + std::to_string(t.time_reached) + ")");
         check(t.time_reached < 7800.0, t.id + " stopped before final stage end");
     }
+
+    // Inverse headline sample: two missing hot-face stages, two readings.
+    SolveConfig inv;
+    inv.case_type = "inverse";
+    inv.room_temp = 25.0;
+    inv.materials.push_back({"硅酸铝纤维板", 0.08, 260.0, 1050.0, 0.14});
+    inv.materials.push_back({"岩棉保温板", 0.12, 120.0, 900.0, 0.05});
+    inv.inverse.stage1_duration = 600.0;
+    inv.inverse.stage2_duration = 1200.0;
+    inv.inverse.temp_min = 25.0;
+    inv.inverse.temp_max = 800.0;
+    inv.inverse.horizon = 7800.0;
+    inv.inverse.readings.push_back({1800.0, 73.02, 0.30});
+    inv.inverse.readings.push_back({3600.0, 104.87, 0.30});
+    inv.tiers.push_back({"coarse16", 16, 2000});
+    inv.tiers.push_back({"fine32", 32, 8000});
+    SolveResult ri = solve(inv);
+    check(ri.ok, "inverse solve ok");
+    check(ri.inverse_tiers.size() == 2, "inverse two tiers produced");
+    for (const InverseTier& it : ri.inverse_tiers) {
+        check(it.status == "ok" && it.feasible,
+              it.id + " inverse feasible: peak [" +
+                  std::to_string(it.peak_lower) + ", " +
+                  std::to_string(it.peak_upper) + "] C, polygon " +
+                  std::to_string(it.polygon.size()) + " verts");
+        check(it.peak_lower >= 25.0 && it.peak_upper <= 800.0,
+              it.id + " inverse peak inside the 25..800 C box");
+    }
+    const InverseTier& i32 = ri.inverse_tiers[1];
+    const InverseTier& i16 = ri.inverse_tiers[0];
+    check(std::abs(i32.peak_lower - 641.23) <= 1.0 &&
+              std::abs(i32.peak_upper - 658.62) <= 1.0,
+          "inverse fine tier within 1 C of reference 641.23..658.62");
+    check(std::abs(i32.peak_lower - 641.23) <
+                  std::abs(i16.peak_lower - 641.23) &&
+              std::abs(i32.peak_upper - 658.62) <
+                  std::abs(i16.peak_upper - 658.62),
+          "inverse fine tier closer to reference than coarse at both ends");
+
+    // Incompatible readings -> empty interval notice.
+    SolveConfig inv_bad = inv;
+    inv_bad.inverse.readings[1].temp = 200.0;
+    SolveResult rib = solve(inv_bad);
+    check(rib.ok, "inverse infeasible still returns envelope");
+    check(rib.inverse_tiers[1].status == "infeasible" &&
+              !std::isfinite(rib.inverse_tiers[1].peak_lower),
+          "incompatible readings -> infeasible with empty interval");
+
+    // Step cap with an unreached reading -> empty interval notice.
+    SolveConfig inv_cap = inv;
+    inv_cap.tiers[1].max_steps = 200;
+    SolveResult ric = solve(inv_cap);
+    check(ric.inverse_tiers[1].status == "step_cap" &&
+              !std::isfinite(ric.inverse_tiers[1].peak_upper),
+          "step budget exhausted with readings left -> empty interval");
 
     std::cout << (failures == 0 ? "SELFTEST OK\n" : "SELFTEST FAILURES: " +
                                                        std::to_string(failures) + "\n");

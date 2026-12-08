@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>停炉后隔热板夹层升温 · 一维瞬态导热试算</title>
+  <title>停炉隔热板热面峰温反求 · 一维瞬态导热试算</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
 <header class="site-header">
   <div class="header-inner">
     <div class="title-block">
-      <h1>停炉后隔热板夹层升温试算</h1>
-      <p class="subtitle">双层板一维瞬态导热（C++ 显式 FTCS 求解器）· 热面分段恒温方案 · 夹层限温与分档步数上限</p>
+      <h1>停炉隔热板热面峰温反求试算</h1>
+      <p class="subtitle">双层板一维瞬态导热（C++ 显式 FTCS 求解器）· 由夹层温度读数反求两段缺失热面恒温的峰温上下界 · 附正问题试算与解析验证</p>
     </div>
     <div class="badges">
       <span class="badge badge-flask">Flask</span>
@@ -25,23 +25,64 @@
 <main class="layout">
   <!-- ===================== 左侧：参数控制 ===================== -->
   <section class="panel control-panel" aria-label="试算参数">
-    <div class="sample-tabs" role="tablist">
-      <button type="button" class="sample-tab active" data-sample="pulse" role="tab" aria-selected="true">
-        停炉短脉冲<span class="tab-sub">双层板 · 四段恒温</span>
+    <div class="sample-tabs sample-tabs-3" role="tablist">
+      <button type="button" class="sample-tab active" data-sample="inverse" role="tab" aria-selected="true">
+        热面峰温反求<span class="tab-sub">两段恒温 · 读数约束</span>
+      </button>
+      <button type="button" class="sample-tab" data-sample="pulse" role="tab" aria-selected="false">
+        停炉短脉冲<span class="tab-sub">双层板 · 正问题</span>
       </button>
       <button type="button" class="sample-tab" data-sample="sine" role="tab" aria-selected="false">
-        单层正弦初温<span class="tab-sub">解析解误差验证</span>
+        单层正弦<span class="tab-sub">解析解验证</span>
       </button>
     </div>
 
     <form id="trial-form" autocomplete="off">
+      <!-- ============ 反求参数 ============ -->
+      <fieldset id="inverse-fields">
+        <legend class="section-label">缺失的两段热面恒温</legend>
+        <div class="form-row">
+          <label class="field">
+            <span class="field-label">第 1 段恒温时长 d₁ (s)</span>
+            <input type="number" id="inv-d1" step="any" min="1" value="600" />
+          </label>
+          <label class="field">
+            <span class="field-label">第 2 段恒温时长 d₂ (s)</span>
+            <input type="number" id="inv-d2" step="any" min="1" value="1200" />
+          </label>
+        </div>
+        <div class="schedule-summary">
+          两段合计 <strong id="inv-duration-total">–</strong> s（上限 7800 s）；
+          第 3 段热面回到室温 <strong id="inv-tail-duration">–</strong> s
+        </div>
+        <p class="hint">两段热面温度 T₁、T₂ 均在 25～800 ℃ 内搜索；t=0 起 T₁ 恒温 d₁ 秒、T₂ 恒温 d₂ 秒，之后热面回到室温，观测窗口固定为停炉后 0～7800 s。</p>
+
+        <legend class="section-label" style="margin-top:10px">夹层温度读数（1～512 条）
+          <button type="button" id="add-reading" class="btn-mini">＋ 添加读数</button>
+        </legend>
+        <div class="schedule-wrap">
+          <table class="schedule-table reading-table">
+            <thead>
+              <tr><th>#</th><th>时刻 t (s)</th><th>温度 (°C)</th><th>允许误差 (°C)</th><th></th></tr>
+            </thead>
+            <tbody id="reading-rows"></tbody>
+          </table>
+        </div>
+        <div class="schedule-summary">
+          已填 <strong id="reading-count">0</strong> 条读数；每条要求
+          <span class="align-note">温度 ± 误差</span> 同时成立，时刻限 0～7800 s。
+        </div>
+      </fieldset>
+
+      <!-- ============ 双层板材料（正问题可选组合；反求固定默认板） ============ -->
       <fieldset id="composite-fields">
         <legend class="section-label">双层板预置材料</legend>
-        <label class="field">
+        <label class="field" id="material-pair-field">
           <span class="field-label">材料组合（热面侧 → 冷面侧）</span>
           <select id="material-pair"></select>
         </label>
         <div id="material-table" class="material-table"></div>
+        <p class="hint" id="inverse-material-hint" hidden>反求按题意沿用默认双层板（硅酸铝纤维 80 mm + 岩棉 120 mm），不可切换。</p>
       </fieldset>
 
       <fieldset id="sine-fields" hidden>
@@ -74,7 +115,7 @@
         </div>
       </fieldset>
 
-      <fieldset id="schedule-fieldset">
+      <fieldset id="schedule-fieldset" hidden>
         <legend class="section-label">热面分段恒温方案
           <button type="button" id="add-stage" class="btn-mini">＋ 添加恒温段</button>
         </legend>
@@ -105,7 +146,7 @@
             <input type="number" id="cap32" step="1" min="1" value="8000" />
           </label>
         </div>
-        <p class="hint">预算耗尽而未到末段结束时，该档标记「未完成」，且不进行两档对照。</p>
+        <p class="hint">预算耗尽而仍有读数未算到（反求）或未到末段结束（正问题）时，该档结果标记未完成。</p>
       </fieldset>
 
       <div class="actions">
@@ -119,9 +160,9 @@
       <summary>方法与数值约定</summary>
       <div class="method-body">
         <p>控制方程：ρᵢcₚ,ᵢ ∂T/∂t = kᵢ ∂²T/∂x²（每层物性预置、取常数）。热面 x=0 为分段恒温 Dirichlet 边界；冷面 x=L 恒为室温 T₀；全场初温 T₀。</p>
-        <p>层间共用同一节点（温度连续），界面控制体取两侧半格做有限体积能量平衡，保证热流守恒：C·dT<sub>if</sub>/dt = (k₁/Δx₁)(T<sub>left</sub>−T<sub>if</sub>) + (k₂/Δx₂)(T<sub>right</sub>−T<sub>if</sub>)，其中 C=½(ρ₁cₚ,₁Δx₁+ρ₂cₚ,₂Δx₂)。</p>
-        <p>时间推进为显式 FTCS。每档先按最严稳定限（内部 r=αΔt/Δx²≤1/2 与界面 C/G）乘安全系数 0.9 得目标步长，再把每个恒温段切成整数步，故段内 Δt 可略有差异、换温必在步边界。</p>
-        <p>两档网格：每层 16 格（双层共 33 节点）与每层 32 格（共 65 节点）。求解器为 C++17，交付前经 ASan+UBSan 与 100 项断言测试。</p>
+        <p>层间共用同一节点（温度连续），界面控制体取两侧半格做有限体积能量平衡，保证热流守恒。时间推进为显式 FTCS，每段切成整数步，换温必在步边界。</p>
+        <p id="method-inverse"><strong>反求原理：</strong>方程线性，令过余温度 x=T−T₀，则夹层响应 u_if(t)=g₁(t)·x₁+g₂(t)·x₂；每档做两次「单位热面脉冲」正算得到 g₁、g₂，每条读数成为 (x₁,x₂) 平面上的带状约束，裁剪 25～800 ℃ 方框得凸可行多边形，热面峰温 max(T₁,T₂) 的上下界在多边形顶点取得。读数互不相容或步数耗尽时区间留空。</p>
+        <p>两档网格：每层 16 格（双层共 33 节点）与每层 32 格（共 65 节点）。求解器为 C++17，交付前经 ASan+UBSan 与断言测试。</p>
       </div>
     </details>
   </section>
@@ -133,15 +174,43 @@
 
     <div class="result-summary card" id="result-summary" hidden>
       <div class="summary-item"><span class="summary-k">样例</span><span class="summary-v" id="sum-case">–</span></div>
-      <div class="summary-item"><span class="summary-k">目标终点</span><span class="summary-v" id="sum-end">–</span></div>
+      <div class="summary-item"><span class="summary-k">目标终点 / 窗口</span><span class="summary-v" id="sum-end">–</span></div>
       <div class="summary-item"><span class="summary-k">求解墙钟</span><span class="summary-v" id="sum-elapsed">–</span></div>
       <div class="summary-item"><span class="summary-k">两档状态</span><span class="summary-v" id="sum-status">–</span></div>
     </div>
 
     <div class="tier-cards" id="tier-cards"></div>
 
-    <!-- 复合样例：夹层历史 + 终态剖面 -->
-    <div id="composite-results">
+    <!-- 反求结果 -->
+    <div id="inverse-results" hidden>
+      <div class="card comparison-card">
+        <div class="card-head">
+          <h2>热面峰温上下界 · 粗细两档对照</h2>
+          <span class="card-sub" id="inverse-rule">峰温 = max(T₁, T₂)，区间在可行多边形顶点取得</span>
+        </div>
+        <div id="inverse-summary-body"></div>
+      </div>
+
+      <div class="card chart-card">
+        <div class="card-head">
+          <h2>可行域：(T₁, T₂) 平面上的凸多边形</h2>
+          <span class="card-sub">方框为 25～800 ℃ 搜索范围；色带为两档裁剪后的可行多边形</span>
+        </div>
+        <canvas id="chart-polygon" class="chart-canvas"></canvas>
+        <div class="chart-legend" id="legend-polygon"></div>
+      </div>
+
+      <div class="card comparison-card">
+        <div class="card-head">
+          <h2>输入读数与分段温度范围</h2>
+          <span class="card-sub">求解器对每条读数在时间步网格上线性插值后施加带状约束</span>
+        </div>
+        <div id="inverse-readings-body"></div>
+      </div>
+    </div>
+
+    <!-- 复合正问题：夹层历史 + 终态剖面 -->
+    <div id="composite-results" hidden>
       <div class="card chart-card">
         <div class="card-head">
           <h2>夹层温度历程与限温判定</h2>
@@ -191,7 +260,7 @@
     </div>
 
     <div class="card placeholder-card" id="placeholder">
-      <p>参数就绪后点击「开始试算」；页面首次打开会自动运行「停炉短脉冲」样例。</p>
+      <p>参数就绪后点击「开始试算」；页面首次打开会自动运行「热面峰温反求」样例（600、1200 s 两段，两条夹层读数）。</p>
     </div>
   </section>
 </main>

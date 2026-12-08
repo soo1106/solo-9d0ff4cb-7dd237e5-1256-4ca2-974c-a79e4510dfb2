@@ -1,0 +1,58 @@
+{
+  "case_type": "inverse",
+  "room_temp": 25.0,
+  "materials": [
+    {
+      "id": "ceramic_fiber",
+      "name": "硅酸铝纤维板",
+      "thickness": 0.08,
+      "rho": 260.0,
+      "cp": 1050.0,
+      "k": 0.14,
+      "description": "热面侧常用耐火隔热材料，α≈5.1e-7 m²/s"
+    },
+    {
+      "id": "rock_wool",
+      "name": "岩棉保温板",
+      "thickness": 0.12,
+      "rho": 120.0,
+      "cp": 900.0,
+      "k": 0.05,
+      "description": "冷面侧保温层，α≈4.6e-7 m²/s"
+    }
+  ],
+  "material_pair": "fiber_rock",
+  "inverse": {
+    "stage1_duration": 600.0,
+    "stage2_duration": 1200.0,
+    "temp_min": 25.0,
+    "temp_max": 800.0,
+    "horizon": 7800.0,
+    "readings": [
+      {
+        "time": 1800.0,
+        "temp": 73.02,
+        "tol": 0.3
+      },
+      {
+        "time": 3600.0,
+        "temp": 104.87,
+        "tol": 0.3
+      }
+    ]
+  },
+  "tiers": [
+    {
+      "id": "tier16",
+      "cells_per_layer": 16,
+      "max_steps": 2000
+    },
+    {
+      "id": "tier32",
+      "cells_per_layer": 32,
+      "max_steps": 200
+    }
+  ],
+  "cfl_safety": 0.9,
+  "history_target": 260
+}

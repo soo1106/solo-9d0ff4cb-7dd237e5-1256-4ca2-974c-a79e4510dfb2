@@ -13,7 +13,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
 
-from defaults import pulse_config, sine_config  # noqa: E402
+from defaults import (  # noqa: E402
+    inverse_config,
+    inverse_stress_config,
+    pulse_config,
+    sine_config,
+)
 
 
 def main() -> int:
@@ -25,6 +30,17 @@ def main() -> int:
         # A deliberately tight cap used to exercise the incomplete path.
         "pulse_capped_config.json": pulse_config(cap16=40, cap32=120),
         "sine_capped_config.json": sine_config(cap16=5, cap32=20),
+        # Inverse headline sample: 600/1200 s stages, two interlayer readings.
+        "inverse_config.json": inverse_config(),
+        # 512 uniform 25 +/- 0.30 C readings over 0..7800 s (stress/repeatability).
+        "inverse_stress_config.json": inverse_stress_config(),
+        # Incompatible readings -> empty interval notice.
+        "inverse_infeasible_config.json": inverse_config(readings=[
+            {"time": 1800.0, "temp": 73.02, "tol": 0.30},
+            {"time": 3600.0, "temp": 200.0, "tol": 0.30},
+        ]),
+        # Fine tier capped before the first reading -> step-cap empty interval.
+        "inverse_capped_config.json": inverse_config(cap16=2000, cap32=200),
     }
     for name, cfg in files.items():
         path = out_dir / name

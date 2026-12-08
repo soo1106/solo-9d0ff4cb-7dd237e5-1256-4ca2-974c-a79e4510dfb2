@@ -57,8 +57,8 @@ def create_app() -> Flask:
         # Lightweight request-shape checks; the C++ solver performs the full
         # physical/numerical validation and returns Chinese error messages.
         case_type = payload.get("case_type")
-        if case_type not in ("composite", "sine"):
-            return jsonify({"ok": False, "error": "case_type 必须是 composite 或 sine"}), 400
+        if case_type not in ("composite", "sine", "inverse"):
+            return jsonify({"ok": False, "error": "case_type 必须是 composite、sine 或 inverse"}), 400
         if not isinstance(payload.get("materials"), list) or not payload["materials"]:
             return jsonify({"ok": False, "error": "materials 必须是非空数组"}), 400
         if not isinstance(payload.get("tiers"), list) or len(payload["tiers"]) != 2:
@@ -72,7 +72,35 @@ def create_app() -> Flask:
                 return jsonify({"ok": False, "error": "两档每层格数必须分别为 16 和 32"}), 400
             if not isinstance(cap, int) or cap < 1 or cap > 10_000_000:
                 return jsonify({"ok": False, "error": "每档步数上限须为 1..10,000,000 的整数"}), 400
-        if case_type == "composite":
+        if case_type == "inverse":
+            inv = payload.get("inverse")
+            if not isinstance(inv, dict):
+                return jsonify({"ok": False, "error": "反求请求必须包含 inverse 参数对象"}), 400
+            d1, d2 = inv.get("stage1_duration"), inv.get("stage2_duration")
+            horizon = inv.get("horizon", 7800.0)
+            if not isinstance(d1, (int, float)) or not isinstance(d2, (int, float)) or d1 <= 0 or d2 <= 0:
+                return jsonify({"ok": False, "error": "两段热面恒温时长都必须为正数"}), 400
+            if not isinstance(horizon, (int, float)) or horizon <= 0:
+                return jsonify({"ok": False, "error": "观测窗口 horizon 必须为正数"}), 400
+            if d1 + d2 > horizon:
+                return jsonify({"ok": False, "error": f"两段时长合计 {d1 + d2} s 超过观测窗口 {horizon} s（上限 7800 s）"}), 400
+            tmin, tmax = inv.get("temp_min", 25.0), inv.get("temp_max", 800.0)
+            if not isinstance(tmin, (int, float)) or not isinstance(tmax, (int, float)) or not (0 <= tmin < tmax):
+                return jsonify({"ok": False, "error": "热面温度搜索区间 temp_min/temp_max 非法"}), 400
+            readings = inv.get("readings")
+            if not isinstance(readings, list) or not (1 <= len(readings) <= 512):
+                return jsonify({"ok": False, "error": "夹层读数数量须在 1..512 条之间"}), 400
+            for row in readings:
+                if not isinstance(row, dict):
+                    return jsonify({"ok": False, "error": "读数格式错误"}), 400
+                tr, temp, tol = row.get("time"), row.get("temp"), row.get("tol")
+                if not isinstance(tr, (int, float)) or not (0 <= tr <= horizon):
+                    return jsonify({"ok": False, "error": f"读数时刻须在停炉后 0..{horizon:g} 秒内"}), 400
+                if not isinstance(temp, (int, float)):
+                    return jsonify({"ok": False, "error": "读数温度必须是数值"}), 400
+                if not isinstance(tol, (int, float)) or tol < 0:
+                    return jsonify({"ok": False, "error": "读数允许误差须为非负数"}), 400
+        elif case_type == "composite":
             sched = payload.get("schedule")
             if not isinstance(sched, list) or not sched:
                 return jsonify({"ok": False, "error": "热面分段恒温方案不能为空"}), 400
